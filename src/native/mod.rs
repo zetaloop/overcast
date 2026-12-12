@@ -758,6 +758,10 @@ fn generate(
                 let rules = matchers.singbox(&service.rules);
                 let mut outbounds = vec![json!({"tag": "direct", "type": "direct"})];
                 outbounds.extend(service.outbounds);
+                output.insert(
+                    "log".to_owned(),
+                    json!({"level": "info", "timestamp": true}),
+                );
                 output.insert("inbounds".to_owned(), json!(service.listeners));
                 output.insert("outbounds".to_owned(), json!(outbounds));
                 output.insert(
