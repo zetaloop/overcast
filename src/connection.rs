@@ -397,22 +397,23 @@ impl Connection {
 
     pub fn edit(&mut self, screen: &mut Screen, store: &Store) -> Result<()> {
         let title = self.summary();
+        let schema = crate::native::schema::Schema::current(store)?;
         form::flat(
             screen,
             &title,
             self,
             |source| match source {
-                Self::Direct(value) => value.controls(store),
-                Self::Http(value) => value.controls(store),
-                Self::Socks(value) => value.controls(store),
-                Self::Vless(value) => value.controls(store),
-                Self::Vmess(value) => value.controls(store),
-                Self::Trojan(value) => value.controls(store),
-                Self::Shadowsocks(value) => value.controls(store),
-                Self::Forward(value) => value.controls(store),
-                Self::Hysteria2(value) => value.controls(store),
-                Self::AnyTls(value) => value.controls(store),
-                Self::Warp(value) => value.controls(store),
+                Self::Direct(value) => value.controls(store, &schema),
+                Self::Http(value) => value.controls(store, &schema),
+                Self::Socks(value) => value.controls(store, &schema),
+                Self::Vless(value) => value.controls(store, &schema),
+                Self::Vmess(value) => value.controls(store, &schema),
+                Self::Trojan(value) => value.controls(store, &schema),
+                Self::Shadowsocks(value) => value.controls(store, &schema),
+                Self::Forward(value) => value.controls(store, &schema),
+                Self::Hysteria2(value) => value.controls(store, &schema),
+                Self::AnyTls(value) => value.controls(store, &schema),
+                Self::Warp(value) => value.controls(store, &schema),
             },
             &[("core", &|source, screen, menu, _| {
                 crate::core::choose(

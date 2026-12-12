@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Map;
 
-use super::{mihomo, options::Options, singbox, xray};
+use super::{mihomo, options::Options, schema::Schema, singbox, xray};
 use crate::{
     Result,
     config::Store,
@@ -156,6 +156,7 @@ impl Core {
         value: &Connection,
         store: &Store,
         pending: Handshake,
+        schema: &Schema,
     ) -> Result<()> {
         self.client(
             value,
@@ -164,6 +165,7 @@ impl Core {
                 pending: Some(pending),
             },
             &mut Map::new(),
+            schema,
         )
         .map(drop)
     }
@@ -197,6 +199,7 @@ impl Peers {
         let pending = Handshake::from(source);
         let server = source.core;
         let clients = crate::profile::draft(source)?;
+        let schema = Schema::current(store)?;
         Ok(move |transport: &Transport| Self {
             server: Some(server),
             clients: clients
@@ -209,7 +212,7 @@ impl Peers {
                     client
                         .core()
                         .candidates(None)
-                        .filter(|&core| core.parameters(&client, store, pending).is_ok())
+                        .filter(|&core| core.parameters(&client, store, pending, &schema).is_ok())
                         .collect()
                 })
                 .collect(),
@@ -266,7 +269,7 @@ impl Peers {
     }
 }
 
-pub(crate) fn check_clients(source: &Inbound, store: &Store) -> Result<()> {
+pub(crate) fn check_clients(source: &Inbound, store: &Store, schema: &Schema) -> Result<()> {
     if let Transport::Grpc(value) = &source.transport {
         source.core.grpc(value, true)?;
     }
@@ -274,7 +277,7 @@ pub(crate) fn check_clients(source: &Inbound, store: &Store) -> Result<()> {
     for client in crate::profile::draft(source)? {
         let mut errors = Vec::new();
         if !client.core().candidates(None).any(|core| {
-            match core.parameters(&client, store, pending) {
+            match core.parameters(&client, store, pending, schema) {
                 Ok(()) => true,
                 Err(error) => {
                     errors.push(message!("{}: {error}", "{}：{error}", super::key(core)));

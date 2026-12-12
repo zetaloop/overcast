@@ -1,11 +1,11 @@
 use crate::language::{message, text as tr};
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use crate::{
     Result,
     config::Store,
     form::{self, Field, Form, Value},
-    native::{parameters::Peers, stack::Stack},
+    native::{parameters::Peers, schema::Schema, stack::Stack},
     security::Material,
     transport::Transport,
     tui::{Menu, Screen},
@@ -345,6 +345,7 @@ pub(crate) fn edit_xhttp(
 pub(crate) struct Choices {
     source: Rc<Connection>,
     store: Store,
+    schema: Arc<Schema>,
 }
 
 impl Choices {
@@ -365,11 +366,12 @@ impl Choices {
             })
         })
     }
-    pub(crate) fn new(mut source: Connection, store: &Store) -> Self {
+    pub(crate) fn new(mut source: Connection, store: &Store, schema: &Arc<Schema>) -> Self {
         source.fit();
         Self {
             source: Rc::new(source),
             store: store.clone(),
+            schema: schema.clone(),
         }
     }
 
@@ -380,7 +382,7 @@ impl Choices {
             .core()
             .candidates(None)
             .filter(|&core| {
-                core.parameters(&source, &self.store, Default::default())
+                core.parameters(&source, &self.store, Default::default(), &self.schema)
                     .is_ok()
             })
             .collect()
@@ -611,10 +613,10 @@ impl Choices {
 macro_rules! client_fields {
     ($variant:ident, $ty:ty { $($key:ident: $label:tt),* $(,)? }) => {
         impl $ty {
-            pub(crate) fn controls(&mut self, store: &$crate::config::Store) -> $crate::form::Fields<'_> {
+            pub(crate) fn controls(&mut self, store: &$crate::config::Store, schema: &std::sync::Arc<$crate::native::schema::Schema>) -> $crate::form::Fields<'_> {
                 let d = Self::default();
                 let choices = $crate::connection::editor::Choices::new(
-                    $crate::connection::Connection::$variant(self.clone()), store
+                    $crate::connection::Connection::$variant(self.clone()), store, schema
                 );
                 let mut fields: $crate::form::Fields<'_> = Vec::new();
                 $($crate::connection::client_fields!(@push fields, choices, self, d, $key, $label);)*

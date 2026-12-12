@@ -106,6 +106,20 @@ pub fn outbound(
         Connection::Forward(_) => unreachable!(),
         Connection::Http(value) => {
             let mut options = Options::new(&value.http)?;
+            let host = value.http.headers.iter().any(|(key, values)| {
+                key.eq_ignore_ascii_case("host") && values.first().is_some_and(|v| !v.is_empty())
+            });
+            let path = value
+                .http
+                .path
+                .as_ref()
+                .is_some_and(|path| !path.is_empty());
+            if host && path {
+                return unsupported(tr(
+                    "sing-box HTTP cannot set both a path and a Host header",
+                    "sing-box HTTP 的路径与 Host 请求头不能同时设置",
+                ));
+            }
             options.take("version");
             let version = match value.http.version {
                 connection::HttpVersion::Auto => None,
@@ -114,6 +128,20 @@ pub fn outbound(
                 connection::HttpVersion::Http3 => Some(3),
             };
             if let Some(version) = version {
+                if version >= 2 && (path || host) {
+                    return unsupported(tr(
+                        "sing-box only supports a path or Host header with HTTP/1",
+                        "sing-box 只有 HTTP/1 支持路径或 Host 请求头",
+                    ));
+                }
+                if (version == 3 || version == 2 && value.http.fixed_version)
+                    && matches!(value.security, Security::None)
+                {
+                    return unsupported(message!(
+                        "sing-box HTTP/{version} requires TLS",
+                        "sing-box HTTP/{version} 需要 TLS"
+                    ));
+                }
                 output.insert("version".to_owned(), json!(version));
             }
             options.rename(
@@ -438,6 +466,7 @@ pub fn listeners(
     users: &[(String, Credential)],
     store: &Store,
     target: Option<(&str, u16)>,
+    schema: &super::schema::Fields,
 ) -> Result<Vec<Map<String, Value>>> {
     let mut output = Map::from_iter([
         ("listen".to_owned(), json!(source.listen.address)),
@@ -634,6 +663,7 @@ pub fn listeners(
         return Ok(vec![output]);
     }
     if let Protocol::Forward(value) = &source.protocol {
+        output.remove("users");
         if value.user_level.is_some() {
             return unsupported(tr(
                 "sing-box fixed forwarding does not support user levels",
@@ -696,6 +726,20 @@ pub fn listeners(
     let mut options = Options::new(&value.http)?;
     options.take("enabled");
     options.take("versions");
+    if !versions.is_empty() && !schema.supports("http", "version") {
+        return unsupported(message!(
+            "This sing-box build cannot select HTTP versions on inbound {}",
+            "此版本的 sing-box 不支持在入站 {} 选择 HTTP 版本",
+            source.name
+        ));
+    }
+    if versions.contains(&3) && matches!(source.security, inbound::Security::None) {
+        return unsupported(message!(
+            "HTTP/3 on inbound {} requires TLS",
+            "入站 {} 的 HTTP/3 需要 TLS",
+            source.name
+        ));
+    }
     if value.socks.enabled {
         if !versions.is_empty() && (!versions.contains(&1) || !versions.contains(&2)) {
             return unsupported(tr(

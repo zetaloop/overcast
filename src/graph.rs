@@ -32,6 +32,7 @@ pub struct Graph<'a> {
 
 pub struct Entry<'a> {
     pub inbound: &'a Inbound,
+    pub modes: BTreeSet<crate::native::listener::Mode>,
     pub accounts: Vec<Account<'a>>,
     pub targets: BTreeSet<(Uuid, Network, Layer)>,
 }
@@ -217,6 +218,7 @@ pub fn build<'a>(
     geodata: &mut Option<u64>,
     progress: &'a Progress,
     mut coverage: Option<&mut HashMap<Uuid, Coverage>>,
+    connect_udp: bool,
     mut reachable: impl FnMut(Core, Destination, Network, Payload) -> Result<bool>,
 ) -> Result<Option<Graph<'a>>> {
     let mut pending = VecDeque::new();
@@ -258,7 +260,7 @@ pub fn build<'a>(
         rules.extend(&rule.children);
     }
     let targets = Targets::load(store, geodata, conditions, progress)?;
-    let mut graph = Analysis::new(&targets, config, progress)?;
+    let mut graph = Analysis::new(&targets, config, progress, connect_udp)?;
     let step = progress.activity(tr("Analyzing routes", "分析分流"));
     let mut entries = Vec::new();
     while let Some(inbound) = pending.pop_front() {
@@ -272,7 +274,7 @@ pub fn build<'a>(
             .filter(|_| inbound.protocol.routing())
             .map(|coverage| coverage.entry(inbound.uuid).or_default());
         let mut accounts = Vec::new();
-        let modes = crate::native::listener::modes(inbound);
+        let modes = crate::native::listener::modes(inbound, connect_udp);
         for network in [Network::Tcp, Network::Udp] {
             let mut receivers = modes
                 .iter()
@@ -402,6 +404,7 @@ pub fn build<'a>(
             );
             entries.push(Entry {
                 inbound,
+                modes,
                 accounts,
                 targets,
             });
@@ -429,12 +432,18 @@ struct Analysis<'a> {
     addresses: Vec<String>,
     variables: HashMap<Condition, Lit>,
     paths: HashMap<(Uuid, Network, Layer), bool>,
+    connect_udp: bool,
     config: &'a Config,
     progress: &'a Progress,
 }
 
 impl<'a> Analysis<'a> {
-    fn new(targets: &Targets, config: &'a Config, progress: &'a Progress) -> Result<Self> {
+    fn new(
+        targets: &Targets,
+        config: &'a Config,
+        progress: &'a Progress,
+        connect_udp: bool,
+    ) -> Result<Self> {
         let mut solver = Solver::new();
         let truth = solver.new_lit();
         solver.add_clause(&[truth]);
@@ -506,6 +515,7 @@ impl<'a> Analysis<'a> {
             addresses,
             variables,
             paths: HashMap::new(),
+            connect_udp,
             config,
             progress,
         })
@@ -745,7 +755,7 @@ impl<'a> Analysis<'a> {
             } else {
                 vec![None]
             };
-            let modes = crate::native::listener::modes(inbound);
+            let modes = crate::native::listener::modes(inbound, self.connect_udp);
             let accepts = |network| {
                 modes
                     .iter()

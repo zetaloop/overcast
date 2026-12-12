@@ -326,16 +326,14 @@ impl Store {
         config.prune(&objects)?;
         config.validate()?;
         config.maintenance.next()?;
-        let (prepared, target) = if let Some(target) = previous.reuse(self, &config, &resources)? {
+        let (prepared, target) = if resources.components.get(&Component::SingBox)
+            == selected.components.get(&Component::SingBox)
+            && let Some(target) = previous.reuse(self, &config, &resources)?
+        {
             (None, target)
         } else {
-            let (prepared, coverage) = native::prepare(
-                self,
-                &config,
-                &mut resources.geodata,
-                &previous.ports,
-                progress,
-            )?;
+            let (prepared, coverage) =
+                native::prepare(self, &config, &mut resources, &previous.ports, progress)?;
             let target = service::Deployment::prepare(
                 self,
                 &config,

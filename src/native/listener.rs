@@ -33,7 +33,7 @@ impl Credential {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Mode {
-    Http1,
+    Http1 { udp: bool },
     Http2,
     Http3,
     Socks,
@@ -66,7 +66,7 @@ impl Mode {
 
     fn family(self) -> &'static str {
         match self {
-            Self::Http1 | Self::Http2 | Self::Http3 => "HTTP/HTTPS",
+            Self::Http1 { .. } | Self::Http2 | Self::Http3 => "HTTP/HTTPS",
             Self::Socks | Self::SocksUdp => "SOCKS",
             Self::Vless => "VLESS",
             Self::Vmess => "VMess",
@@ -87,6 +87,7 @@ impl Mode {
         match self {
             Self::SocksUdp | Self::ShadowsocksUdp | Self::ForwardUdp => network == Network::Udp,
             Self::Forward => network == Network::Tcp,
+            Self::Http1 { udp } => network == Network::Tcp || udp,
             Self::Socks => network == Network::Tcp || source.core != Core::Mihomo,
             Self::Vless
             | Self::Vmess
@@ -110,8 +111,8 @@ impl Mode {
         use crate::connection::{Connection, HttpVersion};
         match client {
             Connection::Http(v) => match v.http.version {
-                HttpVersion::Auto => matches!(self, Self::Http1 | Self::Http2 | Self::Http3),
-                HttpVersion::Http1 => self == Self::Http1,
+                HttpVersion::Auto => matches!(self, Self::Http1 { .. } | Self::Http2 | Self::Http3),
+                HttpVersion::Http1 => matches!(self, Self::Http1 { .. }),
                 HttpVersion::Http2 => self == Self::Http2,
                 HttpVersion::Http3 => self == Self::Http3,
             },
@@ -196,13 +197,14 @@ impl Member {
     }
 }
 
-pub fn modes(source: &Inbound) -> BTreeSet<Mode> {
+pub fn modes(source: &Inbound, connect_udp: bool) -> BTreeSet<Mode> {
     let mut modes = BTreeSet::new();
     match &source.protocol {
         Protocol::Mixed(protocol) => {
             if protocol.http.enabled {
+                let udp = source.core == Core::SingBox && connect_udp;
                 let versions = if protocol.http.versions.is_empty() {
-                    if source.core == Core::SingBox {
+                    if udp {
                         vec![HttpVersion::Http1, HttpVersion::Http2]
                     } else {
                         vec![HttpVersion::Http1]
@@ -211,7 +213,7 @@ pub fn modes(source: &Inbound) -> BTreeSet<Mode> {
                     protocol.http.versions.clone()
                 };
                 modes.extend(versions.into_iter().map(|version| match version {
-                    HttpVersion::Http1 => Mode::Http1,
+                    HttpVersion::Http1 => Mode::Http1 { udp },
                     HttpVersion::Http2 => Mode::Http2,
                     HttpVersion::Http3 => Mode::Http3,
                 }));
@@ -465,7 +467,7 @@ pub fn build(
         }
         let unix = source.listen.address.starts_with('@')
             || Path::new(&source.listen.address).is_absolute();
-        let mut modes = modes(&source);
+        let mut modes = entry.modes.clone();
         let needed = |network| {
             entry
                 .accounts
@@ -1129,7 +1131,7 @@ fn versions(modes: &BTreeSet<Mode>) -> Vec<HttpVersion> {
     modes
         .iter()
         .filter_map(|mode| match mode {
-            Mode::Http1 => Some(HttpVersion::Http1),
+            Mode::Http1 { .. } => Some(HttpVersion::Http1),
             Mode::Http2 => Some(HttpVersion::Http2),
             Mode::Http3 => Some(HttpVersion::Http3),
             _ => None,

@@ -31,7 +31,14 @@ pub fn build(
 ) -> Result<Vec<Selection>> {
     let config = &deployment.config;
     let mut geodata = deployment.geodata;
-    let Some(graph) = crate::native::analyze(store, config, &mut geodata, progress)? else {
+    let Some(graph) = crate::native::analyze(
+        store,
+        config,
+        &mut geodata,
+        progress,
+        deployment.schema(store)?,
+    )?
+    else {
         return Ok(Vec::new());
     };
     let mut builder = Builder {
@@ -149,7 +156,7 @@ impl Builder<'_> {
         }
         let clients = self.clients(source, user.filter(|_| authenticated))?;
         let payload = Payload::from(&source.protocol);
-        let modes = crate::native::listener::modes(source);
+        let modes = entry.modes.clone();
         let mut result = Vec::new();
         for (network, destination) in routes {
             let clients = clients.iter().filter(|client| {
@@ -191,7 +198,7 @@ impl Builder<'_> {
                                             .filter(|_| receiver.system_users())
                                             .map(|user| user.uuid)
                             })
-                            && crate::native::listener::modes(receiver).iter().any(|mode| {
+                            && self.graph.entries[next].modes.iter().any(|mode| {
                                 mode.matches_client(&path[0])
                                     && mode.accepts(
                                         receiver,

@@ -11,6 +11,7 @@ pub(crate) mod options;
 pub(crate) mod parameters;
 mod reality;
 mod routing;
+pub(crate) mod schema;
 pub(crate) mod shadowsocks;
 mod singbox;
 pub(crate) mod stack;
@@ -25,6 +26,7 @@ use std::{
     net::{TcpListener, UdpSocket},
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -42,6 +44,7 @@ use crate::{
     graph::{self, Layer, Payload},
     inbound::{Core, Inbound, Protocol},
     progress::Progress,
+    resource::Resources,
     route::Destination,
 };
 
@@ -115,6 +118,7 @@ impl Chain {
 
 struct Builder<'a> {
     store: &'a Store,
+    schema: Arc<schema::Schema>,
     config: &'a Config,
     progress: &'a Progress,
     services: Vec<Service>,
@@ -128,9 +132,15 @@ struct Builder<'a> {
 }
 
 impl<'a> Builder<'a> {
-    fn new(store: &'a Store, config: &'a Config, progress: &'a Progress) -> Self {
+    fn new(
+        store: &'a Store,
+        config: &'a Config,
+        progress: &'a Progress,
+        schema: Arc<schema::Schema>,
+    ) -> Self {
         Self {
             store,
+            schema,
             config,
             progress,
             services: Vec::new(),
@@ -155,8 +165,9 @@ pub fn available(
     if destination == Destination::Block {
         return Ok(true);
     }
-    let modes = listener::modes(source);
-    let mut builder = Builder::new(store, config, progress);
+    let schema = schema::Schema::current(store)?;
+    let modes = listener::modes(source, schema.inbound.connect_udp());
+    let mut builder = Builder::new(store, config, progress, schema);
     for network in [graph::Network::Tcp, graph::Network::Udp] {
         if modes.iter().any(|mode| mode.carries(source, network))
             && builder.available(
@@ -175,13 +186,25 @@ pub fn available(
 pub fn prepare(
     store: &Store,
     config: &Config,
-    geodata: &mut Option<u64>,
+    resources: &mut Resources,
     ports: &BTreeMap<String, u16>,
     progress: &Progress,
 ) -> Result<(Option<Prepared>, graph::Coverage)> {
-    let mut builder = Builder::new(store, config, progress);
+    let schema = schema::Schema::selected(store, resources)?;
+    generate(store, config, resources, ports, progress, schema)
+}
+
+fn generate(
+    store: &Store,
+    config: &Config,
+    resources: &mut Resources,
+    ports: &BTreeMap<String, u16>,
+    progress: &Progress,
+    schema: Arc<schema::Schema>,
+) -> Result<(Option<Prepared>, graph::Coverage)> {
+    let mut builder = Builder::new(store, config, progress, schema.clone());
     let mut scopes = HashMap::new();
-    let graph = builder.graph(geodata, Some(&mut scopes))?;
+    let graph = builder.graph(&mut resources.geodata, Some(&mut scopes))?;
     let planned: BTreeSet<_> = builder
         .chains
         .keys()
@@ -197,7 +220,7 @@ pub fn prepare(
     let mut clients = BTreeSet::new();
     let mut include = |inbound: &Inbound, layer: Layer| -> Result<()> {
         if layer == Layer::Transport && !inbound.response_only() && clients.insert(inbound.uuid) {
-            parameters::check_clients(inbound, store).map_err(|error| {
+            parameters::check_clients(inbound, store, &schema).map_err(|error| {
                 message!("Inbound {}: {error}", "入站 {}：{error}", inbound.name)
             })?;
         }
@@ -227,7 +250,7 @@ pub fn prepare(
     if listeners.is_empty() {
         return Ok((None, coverage));
     }
-    let catalog = crate::geodata::Catalog::ensure(store, geodata, progress)?;
+    let catalog = crate::geodata::Catalog::ensure(store, &mut resources.geodata, progress)?;
     let data = crate::geodata::Catalog::directory(store, catalog.release);
     builder.reserved = listeners
         .iter()
@@ -364,12 +387,15 @@ pub fn prepare(
         };
         let values = match core {
             Core::Xray => xray::listeners(inbound, &users, store, target)?,
-            Core::SingBox => singbox::listeners(inbound, &users, store, target)?,
+            Core::SingBox => singbox::listeners(inbound, &users, store, target, &schema.inbound)?,
             Core::Mihomo => mihomo::listeners(inbound, &users, store, &mut globals, target)?,
         };
         let values = if core == Core::SingBox {
             let mut expanded = Vec::new();
             for value in values {
+                schema.inbound.check(&value).map_err(|error| {
+                    message!("Inbound {}: {error}", "入站 {}：{error}", inbound.name)
+                })?;
                 for port in &listener.binding.ports {
                     progress.check()?;
                     let mut value = value.clone();
@@ -636,6 +662,25 @@ pub fn prepare(
             }
         }
     }
+    if !schema.outbound.known() && builder.services.iter().any(|s| s.core == Core::SingBox) {
+        drop(builder);
+        let core = Component::SingBox;
+        core.ensure(
+            store,
+            config.channel(core),
+            resources,
+            &progress.group(core.name()),
+        )?;
+        let program = core.program(store, &resources.components[&core])?;
+        return generate(
+            store,
+            config,
+            resources,
+            ports,
+            progress,
+            schema::Schema::read(program)?,
+        );
+    }
     let caddy = if certificates.is_empty() {
         None
     } else {
@@ -808,8 +853,9 @@ pub fn analyze<'a>(
     config: &'a Config,
     geodata: &mut Option<u64>,
     progress: &'a Progress,
+    schema: Arc<schema::Schema>,
 ) -> Result<Option<graph::Graph<'a>>> {
-    Builder::new(store, config, progress).graph(geodata, None)
+    Builder::new(store, config, progress, schema).graph(geodata, None)
 }
 
 impl<'a> Builder<'a> {
@@ -824,6 +870,7 @@ impl<'a> Builder<'a> {
             geodata,
             self.progress,
             coverage,
+            self.schema.inbound.connect_udp(),
             |core, destination, network, payload| {
                 self.available(core, destination, network, payload)
             },
@@ -1032,9 +1079,15 @@ impl<'a> Builder<'a> {
                 }
                 let mut globals = Map::new();
                 let result = if forward {
-                    forward::outbound(connection.network(), core, self.store, &mut globals)
+                    forward::outbound(
+                        connection.network(),
+                        core,
+                        self.store,
+                        &mut globals,
+                        &self.schema,
+                    )
                 } else {
-                    core.outbound(connection, self.store, &mut globals)
+                    core.client(connection, self.store.into(), &mut globals, &self.schema)
                 };
                 match result {
                     Ok(value) => {
@@ -1086,7 +1139,7 @@ impl<'a> Builder<'a> {
                             chain.networks[1] && supported[1],
                         ]
                     } else {
-                        carrier.requests(node.core, chain.networks)
+                        carrier.requests(node.core, chain.networks, &self.schema)
                     };
                     if available == [false, false]
                         || next.iter().any(|chain| chain.networks == available)
@@ -1104,9 +1157,9 @@ impl<'a> Builder<'a> {
             if next.is_empty()
                 && index > 0
                 && payload == Payload::Proxy
-                && nodes
-                    .iter()
-                    .any(|node| carrier.requests(node.core, [true, true]) != [false, false])
+                && nodes.iter().any(|node| {
+                    carrier.requests(node.core, [true, true], &self.schema) != [false, false]
+                })
             {
                 let prefix: BTreeSet<_> = chains
                     .iter()
@@ -1407,20 +1460,12 @@ impl<'a> Builder<'a> {
 }
 
 impl Core {
-    fn outbound(
-        self,
-        connection: &Connection,
-        store: &Store,
-        globals: &mut Map<String, Value>,
-    ) -> Result<Map<String, Value>> {
-        self.client(connection, store.into(), globals)
-    }
-
     fn client(
         self,
         connection: &Connection,
         input: parameters::Input<'_>,
         globals: &mut Map<String, Value>,
+        schema: &schema::Schema,
     ) -> Result<Map<String, Value>> {
         stack::Stack::Outbound(connection).check(
             self,
@@ -1437,7 +1482,11 @@ impl Core {
         }
         match self {
             Self::Xray => xray::outbound(connection, input),
-            Self::SingBox => singbox::outbound(connection, input, globals),
+            Self::SingBox => {
+                let output = singbox::outbound(connection, input, globals)?;
+                schema.outbound.check(&output)?;
+                Ok(output)
+            }
             Self::Mihomo => mihomo::outbound(connection, input, globals),
         }
     }

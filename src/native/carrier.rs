@@ -144,14 +144,19 @@ impl Carrier {
         ]
     }
 
-    pub fn requests(&self, core: Core, parent: [bool; 2]) -> [bool; 2] {
+    pub fn requests(
+        &self,
+        core: Core,
+        parent: [bool; 2],
+        schema: &super::schema::Schema,
+    ) -> [bool; 2] {
         let stream = (parent[0] && self.primary[0] || parent[1] && self.primary[1])
             && self.download.is_none_or(|network| parent[network as usize]);
         [
             stream && self.tcp,
             match self.packets {
                 Packets::Disabled => false,
-                Packets::Http => stream && core == Core::SingBox,
+                Packets::Http => stream && core == Core::SingBox && schema.outbound.connect_udp(),
                 Packets::Stream => stream,
                 Packets::Datagram => parent[1],
                 Packets::Associate => stream && parent[1],

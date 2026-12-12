@@ -220,6 +220,18 @@ impl Deployment {
             .collect()
     }
 
+    pub fn schema(&self, store: &Store) -> Result<std::sync::Arc<crate::native::schema::Schema>> {
+        use crate::native::schema::Schema;
+        match self
+            .units
+            .iter()
+            .find(|unit| unit.component == Component::SingBox)
+        {
+            Some(unit) => Schema::read(unit.program.clone()),
+            None => Schema::current(store),
+        }
+    }
+
     fn certificates(&self) -> BTreeSet<String> {
         self.units
             .iter()

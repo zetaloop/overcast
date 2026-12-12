@@ -27,10 +27,11 @@ pub fn outbound(
     core: Core,
     store: &Store,
     globals: &mut Map<String, Value>,
+    schema: &super::schema::Schema,
 ) -> Result<Map<String, Value>> {
     let direct = Connection::Direct(connection::Direct {
         network: network.clone(),
         ..connection::Direct::default()
     });
-    core.outbound(&direct, store, globals)
+    core.client(&direct, store.into(), globals, schema)
 }
