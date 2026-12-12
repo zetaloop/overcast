@@ -109,7 +109,6 @@ impl Update {
         client: &Agent,
         asset: &Asset,
         tag: &str,
-        specific: bool,
         progress: &Progress,
     ) -> Result<Option<Self>> {
         let candidate = Version::parse(tag.strip_prefix('v').ok_or(tr(
@@ -117,7 +116,7 @@ impl Update {
             "Overcast 发布标签缺少 v 前缀",
         ))?)?;
         let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
-        if !specific && candidate.cmp_precedence(&current).is_lt() {
+        if candidate.cmp_precedence(&current).is_lt() {
             return Ok(None);
         }
         let expected = asset

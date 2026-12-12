@@ -354,7 +354,6 @@ impl Component {
         store: &Store,
         client: &Agent,
         release: &Release,
-        specific: bool,
         progress: &Progress,
     ) -> Result<Prepared> {
         match self {
@@ -362,7 +361,6 @@ impl Component {
                 client,
                 self.package(release)?.asset,
                 &release.tag_name,
-                specific,
                 progress,
             )?)),
             _ => Ok(Prepared::Program(
@@ -550,7 +548,6 @@ pub fn edit(
         let config = store.load()?;
         let resources = Resources::load(store)?;
         let preview = config.preview(component);
-        let installed = resources.components.get(&component);
         let own = component == Component::Overcast;
         let version = component
             .version(&resources)
@@ -568,7 +565,6 @@ pub fn edit(
                 "install",
                 tr("Install latest version", "安装最新版").stylized(),
             ),
-            Item::new("version", tr("Choose version", "指定版本").stylized()),
             Item::new("check", tr("Check for updates", "检查更新").stylized()),
             Item::new(
                 "preview",
@@ -576,13 +572,7 @@ pub fn edit(
             ),
             Item::new("back", tr("Back", "返回").stylized()),
         ];
-        items[1].value = if own {
-            format!("v{version}")
-        } else {
-            installed.map_or_else(String::new, |v| v.tag.clone())
-        };
-        items[1].detail = tr("Release tag", "发布标签").to_owned();
-        items[3].marker = if preview { "■" } else { "□" };
+        items[2].marker = if preview { "■" } else { "□" };
         if let Some(release) = &latest {
             items[0].value = component.package(release)?.version;
         }
@@ -610,7 +600,7 @@ pub fn edit(
                 .map(|release| {
                     latest = Some(release);
                 }),
-            "install" | "version" => {
+            "install" => {
                 if let Some(channel) = channel.as_ref().map(|c| &c.name) {
                     let mut selected = 0;
                     let choices = [
@@ -633,36 +623,12 @@ pub fn edit(
                         continue;
                     }
                 }
-                let version = if items[selected].key == "version" {
-                    let Some(version) =
-                        screen.input(&menu, selected, &items[selected].value, |value, _| {
-                            let version = value.trim();
-                            if version.is_empty() {
-                                return Err(tr("Enter a release tag", "请填写发布标签").into());
-                            }
-                            component.directory(store, version)?;
-                            Ok(version.to_owned())
-                        })?
-                    else {
-                        continue;
-                    };
-                    Some(version)
-                } else {
-                    None
-                };
                 let result = screen.work(
                     tr("Installing component", "安装组件"),
                     component.name(),
                     |progress| {
-                        let release =
-                            component.release(client, version.as_deref(), preview, progress)?;
-                        let updated = match component.prepare(
-                            store,
-                            client,
-                            &release,
-                            version.is_some(),
-                            progress,
-                        )? {
+                        let release = component.release(client, None, preview, progress)?;
+                        let updated = match component.prepare(store, client, &release, progress)? {
                             Prepared::Overcast(update) => {
                                 update.map(|v| v.install(store, progress)).transpose()?
                             }
@@ -680,9 +646,7 @@ pub fn edit(
                 match result {
                     Ok((_, Some(update))) => return Ok(Some(update)),
                     Ok((release, None)) => {
-                        if version.is_none() {
-                            latest = Some(release);
-                        }
+                        latest = Some(release);
                         Ok(())
                     }
                     Err(error) => Err(error),
@@ -728,9 +692,7 @@ pub fn update(
                 scope.spawn(move || {
                     let result = component
                         .release(client, None, preview, &progress)
-                        .and_then(|release| {
-                            component.prepare(store, client, &release, false, &progress)
-                        });
+                        .and_then(|release| component.prepare(store, client, &release, &progress));
                     if let Err(error) = &result {
                         progress.fail(&error.to_string());
                     }
