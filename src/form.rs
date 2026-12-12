@@ -224,15 +224,16 @@ pub fn scoped<T: Form>(
     value: &mut T,
     fields: impl Fn(&mut T) -> Fields<'_>,
 ) -> Result<bool> {
-    edit_group(
-        screen,
-        title,
-        value,
-        None,
-        None,
-        None,
-        (&|v| (v.groups(), fields(v)), &[]),
-    )
+    grouped(screen, title, value, |v| (v.groups(), fields(v)))
+}
+
+pub fn grouped<T>(
+    screen: &mut Screen,
+    title: &str,
+    value: &mut T,
+    fields: impl Fn(&mut T) -> (Vec<Group>, Fields<'_>),
+) -> Result<bool> {
+    edit_group(screen, title, value, None, None, None, (&fields, &[]))
 }
 
 pub fn flat<T>(

@@ -15,7 +15,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Host;
 
-use crate::{Result, config::Store, form::choices, inbound::Inbound, progress::Progress};
+use crate::{
+    Result,
+    component::Component,
+    config::{Config, Store},
+    form::{self, choices},
+    inbound::Inbound,
+    progress::Progress,
+    tui::{Menu, Screen},
+};
 
 #[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum Challenge {
@@ -26,13 +34,69 @@ pub enum Challenge {
     Http,
     #[serde(rename = "tls-alpn-01")]
     TlsAlpn,
+    #[serde(rename = "dns-01")]
+    Dns,
 }
 
 choices!(Challenge {
     Auto: "auto" => ("Automatic", "自动"),
     Http: "http-01" => "HTTP-01",
     TlsAlpn: "tls-alpn-01" => "TLS-ALPN-01",
+    Dns: "dns-01" => "DNS-01",
 });
+
+pub type Zones = BTreeMap<String, Token>;
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Token(String);
+
+impl form::Value for Token {
+    fn edit(&mut self, screen: &mut Screen, menu: &Menu<'_>, selected: usize) -> Result<bool> {
+        let Some(token) = screen.input(menu, selected, "", |input, _| {
+            let token = input.trim();
+            if token.is_empty() {
+                return Err(
+                    tr("Enter a Cloudflare API token", "请填写 Cloudflare API 令牌").into(),
+                );
+            }
+            Ok(token.to_owned())
+        })?
+        else {
+            return Ok(false);
+        };
+        self.0 = token;
+        Ok(true)
+    }
+}
+
+pub fn zones(tokens: &Zones) -> Result<BTreeMap<String, &Token>> {
+    let mut zones = BTreeMap::new();
+    for (zone, token) in tokens {
+        let name = server_name(None, zone)?;
+        if !public(&name) || !name.contains('.') || name.parse::<IpAddr>().is_ok() {
+            return Err(message!(
+                "Invalid Cloudflare zone: {zone}",
+                "Cloudflare 区域名无效：{zone}"
+            )
+            .into());
+        }
+        if token.0.trim().is_empty() {
+            return Err(message!(
+                "Missing Cloudflare API token for {zone}",
+                "缺少 {zone} 的 Cloudflare API 令牌"
+            )
+            .into());
+        }
+        if zones.insert(name, token).is_some() {
+            return Err(message!(
+                "Duplicate Cloudflare zone: {zone}",
+                "Cloudflare 区域重复：{zone}"
+            )
+            .into());
+        }
+    }
+    Ok(zones)
+}
 
 pub fn name(source: &Inbound) -> Result<String> {
     server_name(
@@ -50,6 +114,13 @@ pub fn server_name(server: Option<&str>, host: &str) -> Result<String> {
         .unwrap_or(host)
         .trim()
         .trim_end_matches('.');
+    if value.contains('*') {
+        return Err(tr(
+            "Enter a specific server name and select Wildcard certificate",
+            "请填写具体服务名并选择通配符证书",
+        )
+        .into());
+    }
     let address = value.trim_start_matches('[').trim_end_matches(']');
     if let Ok(address) = address
         .split_once('%')
@@ -66,6 +137,26 @@ pub fn server_name(server: Option<&str>, host: &str) -> Result<String> {
             )
         })?
         .to_string())
+}
+
+pub fn subject(source: &Inbound) -> Result<String> {
+    let name = name(source)?;
+    if source.security.tls().is_some_and(|tls| tls.wildcard) {
+        let Some(suffix) = wildcard(&name) else {
+            return Err(message!(
+                "A wildcard certificate cannot cover {name}",
+                "通配符证书无法覆盖 {name}"
+            )
+            .into());
+        };
+        return Ok(format!("*.{suffix}"));
+    }
+    Ok(name)
+}
+
+pub fn wildcard(name: &str) -> Option<&str> {
+    let (_, suffix) = name.split_once('.')?;
+    (public(name) && name.parse::<IpAddr>().is_err() && suffix.contains('.')).then_some(suffix)
 }
 
 pub fn public(name: &str) -> bool {
@@ -187,7 +278,7 @@ pub fn wait(
 }
 
 pub fn request(names: &mut BTreeMap<String, Challenge>, source: &Inbound) -> Result<String> {
-    let name = name(source)?;
+    let name = subject(source)?;
     let requested = source.security.tls().unwrap().challenge;
     let current = names.entry(name.clone()).or_default();
     if *current == Challenge::Auto {
@@ -205,12 +296,15 @@ pub fn request(names: &mut BTreeMap<String, Challenge>, source: &Inbound) -> Res
 
 pub fn config(
     store: &Store,
+    config: &Config,
     names: &BTreeMap<String, Challenge>,
     port: u16,
     [http, alpn]: [Option<&str>; 2],
-) -> Result<Value> {
+) -> Result<(Value, BTreeMap<String, String>)> {
+    let zones = zones(&config.cloudflare)?;
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     let mut local = Vec::new();
+    let mut requires_cloudflare = Vec::new();
     for (name, &challenge) in names {
         if !public(name) {
             if challenge != Challenge::Auto {
@@ -223,14 +317,30 @@ pub fn config(
             local.push(name);
             continue;
         }
-        if name.starts_with("*.") {
+        let wildcard = name.starts_with("*.");
+        let ip = name.parse::<IpAddr>().is_ok();
+        if wildcard && !matches!(challenge, Challenge::Auto | Challenge::Dns) {
             return Err(message!(
                 "Wildcard certificate {name} requires DNS-01 validation",
                 "通配符证书 {name} 需要 DNS-01 验证"
             )
             .into());
         }
+        let domain = name.strip_prefix("*.").unwrap_or(name);
+        let zone = std::iter::successors(Some(domain), |s| {
+            s.split_once('.').map(|(_, parent)| parent)
+        })
+        .find(|suffix| zones.contains_key(*suffix));
         let method = match (challenge, http, alpn) {
+            (Challenge::Dns, _, _) if ip => {
+                return Err(message!(
+                    "DNS-01 cannot validate IP address {name}",
+                    "IP 地址 {name} 无法使用 DNS-01 验证"
+                )
+                .into());
+            }
+            (Challenge::Auto, _, _) if wildcard => Challenge::Dns,
+            (Challenge::Auto, Some(_), Some(_)) if !ip && zone.is_some() => Challenge::Dns,
             (Challenge::Auto, Some(a), Some(b)) => {
                 return Err(message!(
                     "Cannot validate {name}: TCP 80 is used by {a} and TCP 443 by {b}",
@@ -256,13 +366,28 @@ pub fn config(
             (Challenge::Auto, _, Some(_)) => Challenge::Http,
             _ => challenge,
         };
+        if method == Challenge::Dns && !config.channel(Component::Caddy).cloudflare() {
+            requires_cloudflare.push(name.as_str());
+            continue;
+        }
+        let zone = zone.filter(|_| method == Challenge::Dns);
+        // Caddy uses the first matching policy, including wildcard matches.
         groups
-            .entry((name.parse::<IpAddr>().is_ok(), method))
+            .entry((wildcard, ip, method, zone))
             .or_default()
-            .push(name);
+            .push(name.as_str());
+    }
+    if !requires_cloudflare.is_empty() {
+        let names = requires_cloudflare.join(tr(", ", "、"));
+        return Err(message!(
+            "DNS-01 for {names} requires the Cloudflare update channel for Caddy",
+            "{names} 的 DNS-01 验证需要将 Caddy 的更新渠道切换为 Cloudflare 版"
+        )
+        .into());
     }
     let mut policies = Vec::new();
-    for ((ip, method), subjects) in groups {
+    let mut environment = BTreeMap::new();
+    for ((_, ip, method, zone), subjects) in groups {
         let mut issuer = json!({"module": "acme"});
         if ip {
             issuer["profile"] = json!("shortlived");
@@ -271,6 +396,20 @@ pub fn config(
             Challenge::Auto => {}
             Challenge::Http => issuer["challenges"] = json!({"tls-alpn": {"disabled": true}}),
             Challenge::TlsAlpn => issuer["challenges"] = json!({"http": {"disabled": true}}),
+            Challenge::Dns => {
+                let zone = zone.ok_or_else(|| {
+                    let names = subjects.join(tr(", ", "、"));
+                    message!(
+                        "No Cloudflare zone configured for {names}",
+                        "未配置 {names} 所属的 Cloudflare 区域"
+                    )
+                })?;
+                let variable = format!("CLOUDFLARE_API_TOKEN_{zone}");
+                issuer["challenges"] = json!({"dns": {"provider": {
+                    "name": "cloudflare", "api_token": format!("{{env.{variable}}}")
+                }}});
+                environment.insert(variable, zones[zone].0.clone());
+            }
         }
         policies.push(json!({"subjects": subjects, "issuers": [issuer]}));
     }
@@ -282,17 +421,11 @@ pub fn config(
         "storage": {"module": "file_system", "root": store.directory.join("caddy")},
         "apps": {"tls": {"certificates": {"automate": names.keys().collect::<Vec<_>>()}, "automation": {"policies": policies}}},
     });
-    #[cfg(windows)]
-    {
-        output["logging"] = json!({"logs": {"default": {
-            "writer": {"output": "file", "filename": store.directory.join("logs/caddy.log")},
-        }}});
-    }
     if !local.is_empty() {
         output["apps"]["pki"] =
             json!({"certificate_authorities": {"local": {"install_trust": false}}});
     }
-    Ok(output)
+    Ok((output, environment))
 }
 
 fn safe(name: &str) -> String {

@@ -816,7 +816,7 @@ fn server_tls(source: &Inbound, store: &Store, output: &mut Map<String, Value>) 
             return Ok(());
         }
     };
-    let mut options = Options::new(tls)?;
+    let mut options = Options::server_tls(tls)?;
     options.take("server_name");
     if matches!(source.protocol, Protocol::Hysteria2(_)) {
         options.copy(output, &["alpn"]);

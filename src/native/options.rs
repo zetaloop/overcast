@@ -13,6 +13,13 @@ pub struct Options {
 }
 
 impl Options {
+    pub fn server_tls(tls: &crate::inbound::Tls) -> Result<Self> {
+        let mut options = Self::new(tls)?;
+        options.take("challenge");
+        options.take("wildcard");
+        Ok(options)
+    }
+
     pub fn new<T: Default + Serialize>(value: &T) -> Result<Self> {
         let Value::Object(mut values) = serde_json::to_value(value)? else {
             unreachable!()

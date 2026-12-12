@@ -1114,7 +1114,7 @@ fn material(
 }
 
 fn server_tls(source: &Inbound, tls: &inbound::Tls, store: &Store) -> Result<Value> {
-    let mut options = Options::new(tls)?;
+    let mut options = Options::server_tls(tls)?;
     let (certificate, key) = certificate_paths(store, source)?;
     let mut output = Map::from_iter([(
         "certificates".to_owned(),

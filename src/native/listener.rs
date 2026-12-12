@@ -396,10 +396,6 @@ pub fn build(
     for (index, entry) in graph.entries.iter().enumerate() {
         progress.check()?;
         let mut source = entry.inbound.clone();
-        if let crate::inbound::Security::Tls(tls) = &mut source.security {
-            // The issuer combines validation requests across all listeners for the same name.
-            tls.challenge = Default::default();
-        }
         if !source.listen.enabled {
             source.listen.address = "127.0.0.1".to_owned();
             source.listen.socket = Default::default();
@@ -743,10 +739,16 @@ fn merge(
         }
         match (&source.security, &member.source.security) {
             (crate::inbound::Security::Tls(current), crate::inbound::Security::Tls(other)) => {
-                same(current, other, &["server_name"], "TLS", &members)?;
+                same(
+                    current,
+                    other,
+                    &["server_name", "challenge", "wildcard"],
+                    "TLS",
+                    &members,
+                )?;
                 if source.core != Core::Xray
-                    && crate::certificate::name(&source)?
-                        != crate::certificate::name(&member.source)?
+                    && crate::certificate::subject(&source)?
+                        != crate::certificate::subject(&member.source)?
                 {
                     return Err(conflict(
                         &members,

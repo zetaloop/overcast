@@ -13,7 +13,7 @@ use termina::{
 use uuid::Uuid;
 
 use crate::{
-    Result,
+    Result, certificate,
     config::Store,
     connection::{FastOpen, SocketOption},
     endpoint::Endpoint,
@@ -191,10 +191,17 @@ impl Inbound {
             let allowed = reality.fields_for(value.core);
             form::retain(reality.as_mut(), allowed);
         }
-        if let Security::Tls(tls) = &mut value.security
-            && !tls.public(&value.listen.host)
-        {
-            tls.challenge = Default::default();
+        if let Security::Tls(tls) = &mut value.security {
+            let name = tls.public_name(&value.listen.host);
+            tls.wildcard &= name.as_deref().and_then(certificate::wildcard).is_some();
+            if tls.wildcard {
+                tls.challenge = certificate::Challenge::Dns;
+            } else if name.is_none()
+                || tls.challenge == certificate::Challenge::Dns
+                    && name.as_deref().is_some_and(is_ip)
+            {
+                tls.challenge = Default::default();
+            }
         }
         value.users = value.system_users();
         if value.users || value.protocol.credential().is_none() {
@@ -650,7 +657,8 @@ impl Default for Socks {
 #[serde(default, deny_unknown_fields)]
 pub struct Tls {
     pub server_name: Option<String>,
-    pub challenge: crate::certificate::Challenge,
+    pub wildcard: bool,
+    pub challenge: certificate::Challenge,
     pub alpn: Vec<String>,
     pub min_version: Option<String>,
     pub max_version: Option<String>,
@@ -670,9 +678,52 @@ pub struct Tls {
 }
 
 impl Tls {
-    fn public(&self, host: &str) -> bool {
-        crate::certificate::server_name(self.server_name.as_deref(), host)
-            .is_ok_and(|name| crate::certificate::public(&name))
+    fn public_name(&self, host: &str) -> Option<String> {
+        certificate::server_name(self.server_name.as_deref(), host)
+            .ok()
+            .filter(|name| certificate::public(name))
+    }
+
+    fn edit_server(
+        &mut self,
+        screen: &mut Screen,
+        title: &str,
+        host: &str,
+        zones: &mut certificate::Zones,
+    ) -> Result<bool> {
+        form::grouped(screen, title, &mut (self, zones), |(tls, zones)| {
+            let name = tls.public_name(host);
+            let domain = name.as_deref().is_some_and(|name| !is_ip(name));
+            let can_cover = name.as_deref().and_then(certificate::wildcard).is_some();
+            let wildcard = can_cover && tls.wildcard;
+            let dns = wildcard || domain && tls.challenge == certificate::Challenge::Dns;
+            let groups = tls.groups();
+            let mut fields = tls.fields(Self::default());
+            fields.retain_mut(|field| match field.key() {
+                "wildcard" => can_cover,
+                "challenge" => {
+                    field.restrict(&|key| domain || key != "dns-01");
+                    name.is_some() && !wildcard
+                }
+                _ => true,
+            });
+            if dns {
+                let index = fields
+                    .iter()
+                    .rposition(|f| matches!(f.key(), "challenge" | "wildcard"))
+                    .unwrap();
+                fields.insert(
+                    index + 1,
+                    form::field(
+                        "cloudflare",
+                        tr("Cloudflare zones and API tokens", "Cloudflare 区域与令牌"),
+                        *zones,
+                        BTreeMap::new(),
+                    ),
+                );
+            }
+            (groups, fields)
+        })
     }
 }
 
@@ -764,6 +815,8 @@ fn edit(
 ) -> Result<Option<Uuid>> {
     let mut protocols = BTreeMap::new();
     let initial = serde_json::to_vec(&inbound.effective())?;
+    let saved_zones = store.load()?.cloudflare;
+    let mut zones = saved_zones.clone();
     let deployed = if existing {
         Some(crate::service::Deployment::confirmed(store)?)
     } else {
@@ -782,7 +835,7 @@ fn edit(
     let mut notice = String::new();
     loop {
         let mut active = inbound.effective();
-        let changed = !existing || serde_json::to_vec(&active)? != initial;
+        let changed = !existing || zones != saved_zones || serde_json::to_vec(&active)? != initial;
         let title = if existing {
             message!("Inbound / {}", "入站 / {}", inbound.name)
         } else {
@@ -1038,12 +1091,7 @@ fn edit(
                             &title,
                             &inbound.securities(),
                             |screen, title, tls| {
-                                form::scoped(screen, title, tls, |tls| {
-                                    let public = tls.public(&inbound.listen.host);
-                                    let mut fields = tls.fields(Tls::default());
-                                    fields.retain(|field| public || field.key() != "challenge");
-                                    fields
-                                })
+                                tls.edit_server(screen, title, &inbound.listen.host, &mut zones)
                             },
                             |screen, title, reality| {
                                 reality.use_names();
@@ -1108,6 +1156,9 @@ fn edit(
                         &inbound.name,
                         |progress| {
                             store.update(progress, |config, _| {
+                                if zones != saved_zones {
+                                    config.cloudflare.clone_from(&zones);
+                                }
                                 let mut value = active.clone();
                                 if value.name.trim().is_empty() {
                                     value.name = value.summary();
@@ -1332,6 +1383,7 @@ fields!(Socks {
 
 fields!(Tls {
     server_name: ("Server name", "服务名"),
+    wildcard: ("Wildcard certificate", "通配符证书"),
     challenge: ("Certificate validation", "证书验证"),
     alpn: "ALPN",
     min_version: ("Minimum version", "最低版本"),

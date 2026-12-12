@@ -32,6 +32,8 @@ pub struct Config {
     pub outbounds: Vec<Outbound>,
     pub rules: Vec<Rule>,
     pub components: BTreeMap<Component, Channel>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub cloudflare: crate::certificate::Zones,
     pub maintenance: crate::maintenance::Schedule,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub keys: BTreeMap<Uuid, crate::keys::Keys>,
@@ -45,6 +47,7 @@ impl Default for Config {
             outbounds: vec![Outbound::default_direct()],
             rules: Vec::new(),
             components: BTreeMap::new(),
+            cloudflare: BTreeMap::new(),
             maintenance: Default::default(),
             keys: BTreeMap::new(),
         }
@@ -163,6 +166,7 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        crate::certificate::zones(&self.cloudflare)?;
         let mut identifiers = HashSet::new();
         let mut passwords = HashMap::new();
         for user in &self.users {

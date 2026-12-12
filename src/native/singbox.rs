@@ -1113,7 +1113,7 @@ fn server_tls(source: &Inbound, store: &Store) -> Result<Option<Value>> {
             return super::reality::server(source, reality).map(Some);
         }
     };
-    let mut options = Options::new(tls)?;
+    let mut options = Options::server_tls(tls)?;
     let (certificate, key) = certificate_paths(store, source)?;
     let mut output = Map::from_iter([
         ("enabled".to_owned(), json!(true)),

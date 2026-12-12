@@ -647,7 +647,13 @@ pub fn prepare(
                 .map(|listener| listener.source.name.as_str())
         });
         let port = builder.port("caddy", BTreeSet::from([graph::Network::Tcp]))?;
-        Some(certificate::config(store, &certificates, port, occupied)?)
+        Some(certificate::config(
+            store,
+            config,
+            &certificates,
+            port,
+            occupied,
+        )?)
     };
     progress.check()?;
     let id = Uuid::new_v4();
@@ -766,7 +772,7 @@ pub fn prepare(
             certificates: service.certificates,
         });
     }
-    if let Some(config) = caddy {
+    if let Some((config, environment)) = caddy {
         let working = directory.path().join("caddy");
         store.create_dir(&working)?;
         store.write(&working.join("config.json"), |file| {
@@ -777,7 +783,7 @@ pub fn prepare(
             component: Component::Caddy,
             file: "caddy/config.json".to_owned(),
             assets: Vec::new(),
-            environment: BTreeMap::new(),
+            environment,
             certificates: BTreeSet::new(),
         });
     }
@@ -1465,7 +1471,7 @@ fn path(store: &Store, value: &str) -> PathBuf {
 }
 
 fn certificate_paths(store: &Store, inbound: &Inbound) -> Result<(PathBuf, PathBuf)> {
-    Ok(certificate::paths(store, &certificate::name(inbound)?))
+    Ok(certificate::paths(store, &certificate::subject(inbound)?))
 }
 
 impl crate::security::Material {

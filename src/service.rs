@@ -129,7 +129,9 @@ impl Deployment {
             let Some(installed) = resources.components.get(&unit.component) else {
                 return Ok(None);
             };
-            if unit.component.program(store, installed)? != unit.program {
+            if unit.component.program(store, installed)? != unit.program
+                || installed.cloudflare.is_some() != config.channel(unit.component).cloudflare()
+            {
                 return Ok(None);
             }
         }
@@ -316,7 +318,18 @@ impl Unit {
 
     fn check(&self, progress: &Progress) -> Result<()> {
         progress.check()?;
-        execute(&mut self.command(true))?;
+        if let Err(error) = execute(&mut self.command(true)) {
+            if self.component != Component::Caddy || self.environment.is_empty() {
+                return Err(error);
+            }
+            let mut message = error.to_string();
+            for token in self.environment.values() {
+                let quoted = serde_json::to_string(token)?;
+                message = message.replace(&quoted[1..quoted.len() - 1], "***");
+                message = message.replace(token, "***");
+            }
+            return Err(message.into());
+        }
         Ok(())
     }
 
@@ -789,8 +802,10 @@ impl Orchestrator<'_> {
                 .as_ref()
                 .and_then(|name| self.running.get_mut(name))
                 .and_then(|process| process.status().is_none().then_some(process))
-                .filter(|process| process.unit.program == unit.program)
-            {
+                .filter(|process| {
+                    process.unit.program == unit.program
+                        && process.unit.environment == unit.environment
+                }) {
                 Some(process) => {
                     reload(&process.unit, unit)?;
                     process.unit = unit.clone();
