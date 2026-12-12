@@ -10,6 +10,55 @@ use crate::{
 
 use super::{certificate_paths, hashes, listener::Credential, options::Options, unsupported};
 
+impl connection::HttpOptions {
+    pub(crate) fn has_host(&self) -> bool {
+        self.headers.iter().any(|(key, values)| {
+            key.eq_ignore_ascii_case("host") && values.first().is_some_and(|v| !v.is_empty())
+        })
+    }
+
+    pub(crate) fn singbox_version(&self) -> u8 {
+        use connection::HttpVersion::*;
+        match self.version {
+            Auto if self.has_host() || self.path.as_ref().is_some_and(|v| !v.is_empty()) => 1,
+            Http1 => 1,
+            Auto | Http2 => 2,
+            Http3 => 3,
+        }
+    }
+}
+
+impl inbound::Http {
+    pub(crate) fn singbox_version(&self, socks: bool) -> u8 {
+        if self.versions.contains(&inbound::HttpVersion::Http3) {
+            3
+        } else if !socks
+            && (self.versions.is_empty() || self.versions.contains(&inbound::HttpVersion::Http2))
+        {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+impl super::schema::Fields {
+    pub(crate) fn http_tuning(&self, version: u8) -> std::collections::BTreeSet<String> {
+        let mut fields = Options::fields(|options| http(options, &mut Map::new(), version));
+        fields.retain(|key| {
+            self.supports(
+                "http",
+                if key == "keep_alive" {
+                    "keep_alive_period"
+                } else {
+                    key
+                },
+            )
+        });
+        fields
+    }
+}
+
 pub fn outbound(
     source: &Connection,
     input: super::parameters::Input<'_>,
@@ -106,9 +155,7 @@ pub fn outbound(
         Connection::Forward(_) => unreachable!(),
         Connection::Http(value) => {
             let mut options = Options::new(&value.http)?;
-            let host = value.http.headers.iter().any(|(key, values)| {
-                key.eq_ignore_ascii_case("host") && values.first().is_some_and(|v| !v.is_empty())
-            });
+            let host = value.http.has_host();
             let path = value
                 .http
                 .path
@@ -121,27 +168,22 @@ pub fn outbound(
                 ));
             }
             options.take("version");
-            let version = match value.http.version {
-                connection::HttpVersion::Auto => None,
-                connection::HttpVersion::Http1 => Some(1),
-                connection::HttpVersion::Http2 => Some(2),
-                connection::HttpVersion::Http3 => Some(3),
-            };
-            if let Some(version) = version {
-                if version >= 2 && (path || host) {
-                    return unsupported(tr(
-                        "sing-box only supports a path or Host header with HTTP/1",
-                        "sing-box 只有 HTTP/1 支持路径或 Host 请求头",
-                    ));
-                }
-                if (version == 3 || version == 2 && value.http.fixed_version)
-                    && matches!(value.security, Security::None)
-                {
-                    return unsupported(message!(
-                        "sing-box HTTP/{version} requires TLS",
-                        "sing-box HTTP/{version} 需要 TLS"
-                    ));
-                }
+            let version = value.http.singbox_version();
+            if version >= 2 && (path || host) {
+                return unsupported(tr(
+                    "sing-box only supports a path or Host header with HTTP/1",
+                    "sing-box 只有 HTTP/1 支持路径或 Host 请求头",
+                ));
+            }
+            if (version == 3 || version == 2 && value.http.fixed_version)
+                && matches!(value.security, Security::None)
+            {
+                return unsupported(message!(
+                    "sing-box HTTP/{version} requires TLS",
+                    "sing-box HTTP/{version} 需要 TLS"
+                ));
+            }
+            if value.http.version != connection::HttpVersion::Auto {
                 output.insert("version".to_owned(), json!(version));
             }
             options.rename(
@@ -149,7 +191,7 @@ pub fn outbound(
                 &[("fixed_version", "disable_version_fallback")],
             );
             options.copy(&mut output, &["path", "headers"]);
-            http(&mut options, &mut output)?;
+            http(&mut options, &mut output, version)?;
             options.finish("sing-box HTTP")?;
             if !matches!(value.security, Security::None) {
                 output.insert(
@@ -747,40 +789,35 @@ pub fn listeners(
                 "sing-box Mixed 的 HTTP/1 与 HTTP/2 共同启用",
             ));
         }
-        let mut quic = Map::new();
-        options.copy(
-            &mut quic,
-            &["initial_packet_size", "disable_path_mtu_discovery"],
-        );
-        options.finish(tr("sing-box mixed HTTP", "sing-box Mixed 的 HTTP"))?;
         output.insert("type".to_owned(), json!("mixed"));
-        if versions.contains(&3) {
-            let mut packet = output.clone();
-            packet.insert("type".to_owned(), json!("http"));
-            packet.insert("version".to_owned(), json!([3]));
-            packet.extend(quic);
-            return Ok(vec![output, packet]);
-        }
+        options.finish(tr("sing-box mixed HTTP", "sing-box Mixed 的 HTTP"))?;
     } else {
         output.insert("type".to_owned(), json!("http"));
         if !versions.is_empty() {
             output.insert("version".to_owned(), json!(versions));
         }
-        http(&mut options, &mut output)?;
+        http(&mut options, &mut output, value.http.singbox_version(false))?;
         options.finish(tr("sing-box HTTP inbound", "sing-box HTTP 入站"))?;
     }
     Ok(vec![output])
 }
 
-fn http(options: &mut Options, output: &mut Map<String, Value>) -> Result<()> {
+fn http(options: &mut Options, output: &mut Map<String, Value>, version: u8) -> Result<()> {
+    if version == 1 {
+        return Ok(());
+    }
+    if version == 3 {
+        options.copy(
+            output,
+            &["initial_packet_size", "disable_path_mtu_discovery"],
+        );
+    }
     options.copy(
         output,
         &[
             "stream_receive_window",
             "connection_receive_window",
             "max_concurrent_streams",
-            "initial_packet_size",
-            "disable_path_mtu_discovery",
         ],
     );
     options.durations(

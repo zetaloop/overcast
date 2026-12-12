@@ -18,7 +18,7 @@ use crate::{
     connection::{FastOpen, SocketOption},
     endpoint::Endpoint,
     form::{self, Form, Value, choices, fields},
-    native::stack::Stack,
+    native::{schema::Schema, stack::Stack},
     transport::Transport,
     tui::{Action, Item, Menu, Screen},
     user,
@@ -500,10 +500,36 @@ impl Protocol {
         }
     }
 
-    fn edit(&mut self, screen: &mut Screen, core: Core) -> Result<()> {
+    fn edit(&mut self, screen: &mut Screen, core: Core, tls: bool, schema: &Schema) -> Result<()> {
         let title = self.kind().text();
         match self {
-            Self::Mixed(value) => form::edit(screen, &title, value),
+            Self::Mixed(value) => form::controls(
+                screen,
+                &title,
+                value,
+                None,
+                |v| v.fields(Default::default()),
+                &[("http", &|mixed, screen, menu, index| {
+                    let title = format!("{} / {}", menu.title, menu.items[index].label.content);
+                    let mut versions = HttpVersion::choices();
+                    versions.retain(|(_, _, version)| {
+                        *version == HttpVersion::Http1
+                            || core == Core::SingBox
+                                && schema.inbound.supports("http", "version")
+                                && (*version != HttpVersion::Http3 || tls)
+                    });
+                    form::controls(
+                        screen,
+                        &title,
+                        &mut mixed.http,
+                        None,
+                        |http| http.controls(core, mixed.socks.enabled, schema),
+                        &[("versions", &|http, s, m, i| {
+                            form::list(&mut http.versions, s, m, i, &versions)
+                        })],
+                    )
+                })],
+            ),
             Self::Vless(value) => form::subset(screen, &title, value, |key| {
                 key != "encryption" || core.vless_encryption()
             }),
@@ -620,6 +646,28 @@ pub struct Http {
     pub disable_path_mtu_discovery: bool,
 }
 
+impl Http {
+    fn controls(&mut self, core: Core, socks: bool, schema: &Schema) -> form::Fields<'_> {
+        let active = crate::native::options::Options::new(self).expect("HTTP options serialize");
+        let tuning = schema.inbound.http_tuning(self.singbox_version(socks));
+        let mut fields = self.fields(Self::default());
+        fields.retain(|field| {
+            let key = field.key();
+            if key == "enabled" || active.keys().any(|k| k == key) {
+                return true;
+            }
+            if core != Core::SingBox {
+                return key == "transparent" && core == Core::Xray && !socks;
+            }
+            match key {
+                "versions" => schema.inbound.supports("http", "version"),
+                _ => tuning.contains(key),
+            }
+        });
+        fields
+    }
+}
+
 impl Default for Http {
     fn default() -> Self {
         Self {
@@ -690,6 +738,8 @@ impl Tls {
         title: &str,
         host: &str,
         zones: &mut certificate::Zones,
+        core: Core,
+        schema: &Schema,
     ) -> Result<bool> {
         form::grouped(screen, title, &mut (self, zones), |(tls, zones)| {
             let name = tls.public_name(host);
@@ -698,8 +748,18 @@ impl Tls {
             let wildcard = can_cover && tls.wildcard;
             let dns = wildcard || domain && tls.challenge == certificate::Challenge::Dns;
             let groups = tls.groups();
+            let certificate = !tls.client_certificate_sha256.is_empty()
+                || core == Core::SingBox
+                    && schema.inbound.supports("tls", "client_certificate_sha256");
+            let key = !tls.client_public_key_sha256.is_empty()
+                || core == Core::SingBox
+                    && schema
+                        .inbound
+                        .supports("tls", "client_certificate_public_key_sha256");
             let mut fields = tls.fields(Self::default());
             fields.retain_mut(|field| match field.key() {
+                "client_certificate_sha256" => certificate,
+                "client_public_key_sha256" => key,
                 "wildcard" => can_cover,
                 "challenge" => {
                     field.restrict(&|key| domain || key != "dns-01");
@@ -1076,9 +1136,15 @@ fn edit(
                         .padding_scheme
                         .edit(screen, &menu, selected)
                         .map(|_| ()),
-                    protocol => protocol.edit(screen, inbound.core),
+                    protocol => protocol.edit(
+                        screen,
+                        inbound.core,
+                        matches!(active.security, Security::Tls(_)),
+                        Schema::current(store)?.as_ref(),
+                    ),
                 },
                 "security" => {
+                    let schema = Schema::current(store)?;
                     let title = message!("{} / Encryption", "{} / 加密", menu.title);
                     let mut security = if inbound.security.index() == active.security.index() {
                         inbound.security.clone()
@@ -1091,7 +1157,14 @@ fn edit(
                             &title,
                             &inbound.securities(),
                             |screen, title, tls| {
-                                tls.edit_server(screen, title, &inbound.listen.host, &mut zones)
+                                tls.edit_server(
+                                    screen,
+                                    title,
+                                    &inbound.listen.host,
+                                    &mut zones,
+                                    inbound.core,
+                                    &schema,
+                                )
                             },
                             |screen, title, reality| {
                                 reality.use_names();

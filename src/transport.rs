@@ -371,7 +371,10 @@ impl Value for Transport {
             field,
             &Self::variants(),
             |value, screen, title| {
-                let peers = crate::native::parameters::Peers::client(crate::native::stack::CORES);
+                let peers = crate::native::parameters::Peers::client(
+                    crate::native::stack::CORES,
+                    Default::default(),
+                );
                 value.edit(screen, title, &peers, None)
             },
             form::edit,

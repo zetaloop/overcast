@@ -610,77 +610,104 @@ impl<T: Value> Value for Vec<T> {
     }
 
     fn edit(&mut self, screen: &mut Screen, parent: &Menu<'_>, field: usize) -> Result<bool> {
-        let title = format!("{} / {}", parent.title, parent.items[field].label.content);
-        let mut selected = 0;
-        let mut notice = String::new();
-        let mut changed = false;
-        loop {
-            let mut items: Vec<_> = self
-                .iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    let mut item =
-                        Item::new((index + 1).to_string(), (index + 1).to_string().stylized());
-                    item.value = value.text();
-                    item.marker = value.marker();
-                    item.show_value = true;
-                    item
-                })
-                .collect();
-            let mut add = Item::new("add", tr("Add", "添加").stylized());
-            add.gap = !items.is_empty();
-            items.push(add);
-            items.push(Item::new("back", tr("Back", "返回").stylized()));
-            let menu = Menu {
-                title: &title,
-                heading: "",
-                items: &items,
-                help: tr(
-                    "Arrow keys to select\nEnter to edit\nDel to remove\nAlt+↑↓ to move\nEsc to go back",
-                    "方向键 选择\n回车键 编辑\nDel 删除\nAlt+↑↓ 移动\nEsc 返回",
-                ),
-            };
-            let result = match screen.select(&menu, &mut selected, &notice)? {
-                Action::Back => return Ok(changed),
-                Action::Select if selected == items.len() - 1 => return Ok(changed),
-                Action::Select if selected == self.len() => {
-                    T::create(screen, &menu, selected).map(|value| {
-                        if let Some(value) = value {
-                            self.push(value);
-                            true
-                        } else {
-                            false
-                        }
-                    })
+        list(self, screen, parent, field, &[])
+    }
+}
+
+pub fn list<T: Value>(
+    values: &mut Vec<T>,
+    screen: &mut Screen,
+    parent: &Menu<'_>,
+    field: usize,
+    choices: &[(&str, &str, T)],
+) -> Result<bool> {
+    let title = format!("{} / {}", parent.title, parent.items[field].label.content);
+    let mut selected = 0;
+    let mut notice = String::new();
+    let mut changed = false;
+    loop {
+        let mut items: Vec<_> = values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let mut item =
+                    Item::new((index + 1).to_string(), (index + 1).to_string().stylized());
+                item.value = value.text();
+                item.marker = value.marker();
+                item.show_value = true;
+                item
+            })
+            .collect();
+        let mut add = Item::new("add", tr("Add", "添加").stylized());
+        add.gap = !items.is_empty();
+        items.push(add);
+        items.push(Item::new("back", tr("Back", "返回").stylized()));
+        let menu = Menu {
+            title: &title,
+            heading: "",
+            items: &items,
+            help: tr(
+                "Arrow keys to select\nEnter to edit\nDel to remove\nAlt+↑↓ to move\nEsc to go back",
+                "方向键 选择\n回车键 编辑\nDel 删除\nAlt+↑↓ 移动\nEsc 返回",
+            ),
+        };
+        let result = match screen.select(&menu, &mut selected, &notice)? {
+            Action::Back => return Ok(changed),
+            Action::Select if selected == items.len() - 1 => return Ok(changed),
+            Action::Select if !choices.is_empty() => {
+                let current = values.get(selected).and_then(|v| {
+                    choices
+                        .iter()
+                        .position(|(_, _, item)| item.text() == v.text())
+                });
+                let Some(index) = pick(screen, &title, choices, current, |_| String::new())? else {
+                    continue;
+                };
+                let value = choices[index].2.clone();
+                if let Some(slot) = values.get_mut(selected) {
+                    *slot = value;
+                } else {
+                    values.push(value);
                 }
-                Action::Select => self[selected].edit(screen, &menu, selected),
-                Action::Key(key) if key.code == KeyCode::Delete && selected < self.len() => {
-                    self.remove(selected);
-                    Ok(true)
-                }
-                Action::Key(key)
-                    if key.modifiers.contains(Modifiers::ALT)
-                        && matches!(key.code, KeyCode::Up | KeyCode::Down)
-                        && selected < self.len() =>
-                {
-                    let destination = if key.code == KeyCode::Up {
-                        selected.saturating_sub(1)
-                    } else {
-                        (selected + 1).min(self.len() - 1)
-                    };
-                    self.swap(selected, destination);
-                    selected = destination;
-                    Ok(true)
-                }
-                _ => continue,
-            };
-            match result {
-                Ok(edited) => {
-                    changed |= edited;
-                    notice.clear();
-                }
-                Err(error) => notice = error.to_string(),
+                Ok(true)
             }
+            Action::Select if selected == values.len() => {
+                T::create(screen, &menu, selected).map(|value| {
+                    if let Some(value) = value {
+                        values.push(value);
+                        true
+                    } else {
+                        false
+                    }
+                })
+            }
+            Action::Select => values[selected].edit(screen, &menu, selected),
+            Action::Key(key) if key.code == KeyCode::Delete && selected < values.len() => {
+                values.remove(selected);
+                Ok(true)
+            }
+            Action::Key(key)
+                if key.modifiers.contains(Modifiers::ALT)
+                    && matches!(key.code, KeyCode::Up | KeyCode::Down)
+                    && selected < values.len() =>
+            {
+                let destination = if key.code == KeyCode::Up {
+                    selected.saturating_sub(1)
+                } else {
+                    (selected + 1).min(values.len() - 1)
+                };
+                values.swap(selected, destination);
+                selected = destination;
+                Ok(true)
+            }
+            _ => continue,
+        };
+        match result {
+            Ok(edited) => {
+                changed |= edited;
+                notice.clear();
+            }
+            Err(error) => notice = error.to_string(),
         }
     }
 }

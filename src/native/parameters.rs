@@ -1,5 +1,5 @@
 use crate::language::{message, text as tr};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use serde_json::Map;
 
@@ -177,6 +177,7 @@ impl Core {
 pub(crate) struct Peers {
     pub server: Option<Core>,
     pub clients: Vec<Vec<Core>>,
+    schema: Arc<Schema>,
 }
 
 impl Peers {
@@ -192,6 +193,16 @@ impl Peers {
                 .any(|cores| cores.iter().all(|core| core.paired_identity()))
     }
 
+    pub(crate) fn pin(&self, field: &str, reality: bool) -> bool {
+        self.clients.iter().all(|cores| {
+            cores.iter().any(|core| match core {
+                Core::SingBox => !reality && self.schema.outbound.supports("tls", field),
+                Core::Xray => !reality && field == "certificate_sha256",
+                Core::Mihomo => field == "certificate_sha256",
+            })
+        })
+    }
+
     pub(crate) fn transports<'a>(
         source: &Inbound,
         store: &'a Store,
@@ -202,6 +213,7 @@ impl Peers {
         let schema = Schema::current(store)?;
         Ok(move |transport: &Transport| Self {
             server: Some(server),
+            schema: schema.clone(),
             clients: clients
                 .iter()
                 .cloned()
@@ -219,10 +231,11 @@ impl Peers {
         })
     }
 
-    pub(crate) fn client(cores: impl IntoIterator<Item = Core>) -> Self {
+    pub(crate) fn client(cores: impl IntoIterator<Item = Core>, schema: Arc<Schema>) -> Self {
         Self {
             server: None,
             clients: vec![cores.into_iter().collect()],
+            schema,
         }
     }
 

@@ -11,7 +11,9 @@ use crate::{
     tui::{Menu, Screen},
 };
 
-use super::{AddressStrategy, Connection, Core, FastOpen, Network, Security, Tls};
+use super::{
+    AddressStrategy, Connection, Core, FastOpen, HttpOptions, HttpVersion, Network, Security, Tls,
+};
 use crate::inbound::Core as Engine;
 
 impl Connection {
@@ -172,6 +174,20 @@ impl crate::core::Draft for Connection {
 type Candidates<'a, T> = dyn Fn(&T) -> Peers + 'a;
 
 impl Tls {
+    fn pin_fields(&mut self, peers: &Peers, reality: bool) -> form::Fields<'_> {
+        let certificate =
+            !self.certificate_sha256.is_empty() || peers.pin("certificate_sha256", reality);
+        let key = !self.public_key_sha256.is_empty()
+            || peers.pin("certificate_public_key_sha256", reality);
+        let mut fields = self.fields(Self::default());
+        fields.retain(|field| match field.key() {
+            "certificate_sha256" => certificate,
+            "public_key_sha256" => key,
+            _ => true,
+        });
+        fields
+    }
+
     fn paired(&self, requested: Core, candidates: &Candidates<'_, Self>) -> bool {
         if requested != Core::Auto {
             return requested.candidates(None).any(Engine::paired_identity);
@@ -203,6 +219,7 @@ impl Tls {
         screen: &mut Screen,
         title: &str,
         requested: Core,
+        reality: bool,
         candidates: &Candidates<'_, Self>,
     ) -> Result<bool> {
         let edit = |cert: bool, tls: &mut Self, screen: &mut Screen, menu: &Menu<'_>, index| {
@@ -237,7 +254,7 @@ impl Tls {
                 } else {
                     None
                 };
-                let mut fields = tls.fields(Self::default());
+                let mut fields = tls.pin_fields(&candidates(tls), reality);
                 if let Some((key, text)) = hint
                     && let Some(field) = fields.iter_mut().find(|f| f.key() == key)
                 {
@@ -267,7 +284,11 @@ fn edit_security(
         screen,
         title,
         modes,
-        |s, t, tls| tls.edit_tls(s, t, requested, &|v| candidates(&Security::Tls(v.clone()))),
+        |s, t, tls| {
+            tls.edit_tls(s, t, requested, false, &|v| {
+                candidates(&Security::Tls(v.clone()))
+            })
+        },
         |s, t, r| {
             form::controls(
                 s,
@@ -278,7 +299,7 @@ fn edit_security(
                 &[("tls", &|r, s, m, i| {
                     let security = r.clone();
                     let title = format!("{} / {}", m.title, m.items[i].label.content);
-                    r.tls.edit_tls(s, &title, requested, &|v| {
+                    r.tls.edit_tls(s, &title, requested, true, &|v| {
                         let mut r = security.clone();
                         r.tls = v.clone();
                         candidates(&Security::Reality(Box::new(r)))
@@ -386,6 +407,70 @@ impl Choices {
                     .is_ok()
             })
             .collect()
+    }
+
+    fn peers(&self, change: impl FnOnce(&mut Connection)) -> Peers {
+        Peers::client(self.candidates(change), self.schema.clone())
+    }
+
+    fn http_fields<'a>(&self, http: &'a mut HttpOptions) -> form::Fields<'a> {
+        let candidates = |version, fixed| {
+            self.candidates(|c| {
+                let Connection::Http(client) = c else {
+                    unreachable!()
+                };
+                client.http = http.clone();
+                client.http.version = version;
+                client.http.fixed_version = fixed;
+            })
+        };
+        let available = candidates(http.version, http.fixed_version);
+        let singbox = available.contains(&Engine::SingBox);
+        let versions: Vec<_> = HttpVersion::choices()
+            .into_iter()
+            .filter(|(_, _, version)| {
+                *version == http.version || !candidates(*version, http.fixed_version).is_empty()
+            })
+            .collect();
+        let version = versions.len() > 1 || http.version != HttpVersion::Auto;
+        let fixed = http.version != HttpVersion::Auto && !candidates(http.version, true).is_empty();
+        let path =
+            !http.has_host() && matches!(http.version, HttpVersion::Auto | HttpVersion::Http1);
+        let tuning = self.schema.outbound.http_tuning(http.singbox_version());
+        let active = crate::native::options::Options::new(http).expect("HTTP options serialize");
+        let mut fields = http.fields(HttpOptions::default());
+        fields.retain_mut(|field| {
+            let key = field.key();
+            if key == "version" {
+                field.restrict(&|k| versions.iter().any(|(name, _, _)| k == *name));
+                return version;
+            }
+            if active.keys().any(|k| k == key) {
+                return true;
+            }
+            match key {
+                "user_level" | "user_label" => available.contains(&Engine::Xray),
+                "headers" => !available.is_empty(),
+                "fixed_version" => fixed,
+                "path" => path && singbox && self.schema.outbound.supports("http", key),
+                _ => singbox && tuning.contains(key),
+            }
+        });
+        fields
+    }
+
+    pub(crate) fn http<'a>(
+        &self,
+        label: &'static str,
+        value: &'a mut HttpOptions,
+        default: HttpOptions,
+    ) -> Box<dyn Field + 'a> {
+        let context = self.clone();
+        form::control("http", label, value, default, None, move |v, s, m, _| {
+            form::scoped(s, &format!("{} / {label}", m.title), v, |http| {
+                context.http_fields(http)
+            })
+        })
     }
 
     pub(crate) fn network<'a>(
@@ -506,7 +591,7 @@ impl Choices {
                     &format!("{} / {label}", menu.title),
                     &modes,
                     context.source.core(),
-                    &|s| Peers::client(context.candidates(|c| *c.stream().0.unwrap() = s.clone())),
+                    &|s| context.peers(|c| *c.stream().0.unwrap() = s.clone()),
                 )?;
                 if changed {
                     *slot = active.clone();
@@ -528,13 +613,14 @@ impl Choices {
                 s,
                 &format!("{} / {label}", m.title),
                 ctx.source.core(),
+                false,
                 &|v| {
-                    Peers::client(ctx.candidates(|c| {
+                    ctx.peers(|c| {
                         let Connection::Hysteria2(hy) = c else {
                             unreachable!()
                         };
                         hy.tls = v.clone();
-                    }))
+                    })
                 },
             )
         })
@@ -586,18 +672,18 @@ impl Choices {
                     field,
                     &choices,
                     |value, screen, title| {
-                        let peers = Peers::client(context.candidates(|c| {
+                        let peers = context.peers(|c| {
                             *c.stream().1.unwrap() = Transport::Grpc(Default::default())
-                        }));
+                        });
                         let requested = context.source.core();
                         let fixed = requested.candidates(None).find(|_| requested != Core::Auto);
                         value.edit(screen, title, &peers, fixed)
                     },
                     |screen, title, x| {
                         edit_xhttp(x, screen, title, context.source.core(), &|v| {
-                            Peers::client(context.candidates(|c| {
+                            context.peers(|c| {
                                 *c.stream().1.unwrap() = Transport::XHttp(Box::new(v.clone()))
-                            }))
+                            })
                         })
                     },
                 )?;
@@ -644,6 +730,9 @@ macro_rules! client_fields {
     };
     (@push $f:ident, $c:ident, $s:ident, $d:ident, vless, $label:tt) => {
         $f.push($c.vless($crate::language::label!($label), &mut $s.vless, $d.vless));
+    };
+    (@push $f:ident, $c:ident, $s:ident, $d:ident, http, $label:tt) => {
+        $f.push($c.http($crate::language::label!($label), &mut $s.http, $d.http));
     };
     (@push $f:ident, $c:ident, $s:ident, $d:ident, $key:ident, $label:tt) => {
         $f.push($crate::form::field(stringify!($key), $crate::language::label!($label), &mut $s.$key, $d.$key));

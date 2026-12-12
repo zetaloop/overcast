@@ -271,8 +271,19 @@ fn configure(source: &mut Inbound, modes: &BTreeSet<Mode>) {
     match &mut source.protocol {
         Protocol::Mixed(value) => {
             let versions = versions(modes);
+            let explicit = !value.http.versions.is_empty();
+            if source.core == Core::SingBox
+                && value.http.versions.contains(&HttpVersion::Http3)
+                && !versions.contains(&HttpVersion::Http3)
+            {
+                // When HTTP/3 is enabled, sing-box interprets the tuning fields as QUIC options.
+                value.http = crate::inbound::Http {
+                    transparent: value.http.transparent,
+                    ..Default::default()
+                };
+            }
             value.http.enabled = !versions.is_empty();
-            if !value.http.versions.is_empty() {
+            if explicit {
                 value.http.versions = versions;
             }
             value.socks.enabled = modes.contains(&Mode::Socks);
