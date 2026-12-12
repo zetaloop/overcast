@@ -383,7 +383,7 @@ fn peer_options(
                 Some(keys) => format!("{}:{credential}", keys.password),
                 None => credential,
             };
-            clients.push(Connection::Shadowsocks(crate::shadowsocks::Client {
+            let mut client = Connection::Shadowsocks(crate::shadowsocks::Client {
                 server,
                 port,
                 password,
@@ -395,9 +395,13 @@ fn peer_options(
                     udp: (!(value.tcp || value.udp)).then_some(false),
                     ..crate::shadowsocks::ClientOptions::default()
                 },
-                multiplex: multiplex(value.multiplex.as_ref()),
+                multiplex: multiplex(value.multiplex.as_ref().filter(|_| value.tcp)),
                 ..crate::shadowsocks::Client::default()
-            }));
+            });
+            if value.tcp && !value.udp {
+                stream(&mut client, source.core);
+            }
+            clients.push(client);
         }
         Protocol::Hysteria2(value) => {
             clients.push(Connection::Hysteria2(crate::hysteria::Client {
