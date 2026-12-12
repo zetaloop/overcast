@@ -49,6 +49,7 @@ use crate::{
 #[serde(default, deny_unknown_fields)]
 pub struct Deployment {
     pub id: Uuid,
+    generator: String,
     pub config: Config,
     pub geodata: Option<u64>,
     pub ports: BTreeMap<String, u16>,
@@ -76,6 +77,25 @@ struct Status {
     id: Uuid,
     activity: Option<String>,
     error: Option<String>,
+    #[serde(default)]
+    restored: bool,
+}
+
+impl Status {
+    fn read(store: &Store) -> Result<Option<Self>> {
+        match fs::read(store.directory.join("status.json")) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn save(&self, store: &Store) -> Result<()> {
+        store.write(&store.directory.join("status.json"), |file| {
+            serde_json::to_writer(file, self)?;
+            Ok(())
+        })
+    }
 }
 
 enum Event {
@@ -92,6 +112,10 @@ enum Exit {
 }
 
 impl Deployment {
+    fn current(&self) -> bool {
+        self.generator == env!("CARGO_PKG_VERSION")
+    }
+
     pub fn confirmed(store: &Store) -> Result<Self> {
         let _lock = store.lock()?;
         Self::load(store)
@@ -119,7 +143,10 @@ impl Deployment {
         config: &Config,
         resources: &Resources,
     ) -> Result<Option<Self>> {
-        if self.config.runtime()? != config.runtime()? || self.geodata != resources.geodata {
+        if !self.current()
+            || self.config.runtime()? != config.runtime()?
+            || self.geodata != resources.geodata
+        {
             return Ok(None);
         }
         if !self.config.keys.iter().all(|(id, used)| {
@@ -141,7 +168,6 @@ impl Deployment {
             }
         }
         Ok(Some(Self {
-            id: Uuid::new_v4(),
             config: Config {
                 keys: self.config.keys.clone(),
                 ..config.clone()
@@ -160,7 +186,7 @@ impl Deployment {
         progress: &Progress,
     ) -> Result<Self> {
         let mut deployment = Self {
-            id: Uuid::new_v4(),
+            generator: env!("CARGO_PKG_VERSION").to_owned(),
             config: Config {
                 keys: prepared.map(|p| p.keys.clone()).unwrap_or_default(),
                 ..config.clone()
@@ -492,14 +518,18 @@ pub fn set_running(store: &Store, start: bool, progress: &Progress) -> Result<()
             None,
         )?;
         platform::install(store)?;
-        if let Err(error) = wait(store, id, progress, &step) {
-            platform::remove().map_err(|stop| {
-                message!(
-                    "{error}; could not stop the service: {stop}",
-                    "{error}；停止服务失败：{stop}"
-                )
-            })?;
-            return Err(error);
+        match wait(store, id, progress, &step) {
+            Ok(Some(warning)) => progress.warn("Overcast", &warning),
+            Ok(None) => {}
+            Err(error) => {
+                platform::remove().map_err(|stop| {
+                    message!(
+                        "{error}; could not stop the service: {stop}",
+                        "{error}；停止服务失败：{stop}"
+                    )
+                })?;
+                return Err(error);
+            }
         }
         step.finish(tr("Started", "已启动"));
     } else {
@@ -519,23 +549,22 @@ pub fn restart(store: &Store, id: Uuid, progress: &Progress) -> Result<()> {
         None,
     )?;
     platform::restart()?;
-    wait(store, id, progress, &step)?;
+    if let Some(error) = wait(store, id, progress, &step)? {
+        return Err(error.into());
+    }
     step.finish(tr("Started", "已启动"));
     Ok(())
 }
 
-fn wait(store: &Store, id: Uuid, progress: &Progress, step: &Step) -> Result<()> {
-    let path = store.directory.join("status.json");
+fn wait(store: &Store, id: Uuid, progress: &Progress, step: &Step) -> Result<Option<String>> {
     let changed = progress.clone();
     let mut watcher =
         notify::recommended_watcher(move |_: notify::Result<notify::Event>| changed.notify())?;
     watcher.watch(&store.directory, RecursiveMode::NonRecursive)?;
-    let mut result = Ok(());
+    let mut result = Ok(None);
     progress.until(|| {
-        let status: Status = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
+        let Some(status) = Status::read(store)? else {
+            return Ok(false);
         };
         if status.id != id && !(status.id.is_nil() && status.error.is_some()) {
             return Ok(false);
@@ -544,7 +573,9 @@ fn wait(store: &Store, id: Uuid, progress: &Progress, step: &Step) -> Result<()>
             step.detail(activity);
             return Ok(false);
         }
-        if let Some(error) = status.error {
+        if status.restored {
+            result = Ok(status.error);
+        } else if let Some(error) = status.error {
             result = Err(error.into());
         }
         Ok(true)
@@ -637,51 +668,16 @@ fn orchestrate(
         running: BTreeMap::new(),
         generation: 0,
     };
-    let mut deployment: Option<Deployment> = None;
+    let mut deployment = orchestrator.boot()?;
     let mut retries: BTreeMap<String, Instant> = BTreeMap::new();
     let mut delays: BTreeMap<String, Duration> = BTreeMap::new();
-    let mut maintenance = None;
+    let mut maintenance = deployment
+        .config
+        .maintenance
+        .next()?
+        .map(|delay| Instant::now() + delay);
     let mut maintaining = false;
-    let mut pending = true;
     loop {
-        if pending {
-            pending = false;
-            let target = Deployment::load(store)?;
-            let id = target.id;
-            let error = match orchestrator.transition(&target) {
-                Ok(()) => {
-                    retries.clear();
-                    delays.retain(|name, _| orchestrator.running.contains_key(name));
-                    if deployment
-                        .as_ref()
-                        .is_none_or(|old| old.config.maintenance != target.config.maintenance)
-                    {
-                        maintenance = target
-                            .config
-                            .maintenance
-                            .next()?
-                            .map(|delay| Instant::now() + delay);
-                    }
-                    deployment = Some(target);
-                    None
-                }
-                Err(error) => {
-                    log(
-                        store,
-                        &message!(
-                            "Could not apply deployment: {error}",
-                            "应用部署失败：{error}"
-                        ),
-                    );
-                    if deployment.is_none() {
-                        return Err(error);
-                    }
-                    Some(error.to_string())
-                }
-            };
-            report(store, id, None, error)?;
-        }
-        let deployment = deployment.as_ref().unwrap();
         let deadline = retries.values().copied().chain(maintenance).min();
         let event = match deadline {
             Some(deadline) => {
@@ -694,7 +690,34 @@ fn orchestrate(
                 if let Err(error) = crate::language::load(store) {
                     log(store, &error.to_string());
                 }
-                pending = true;
+                let target = Deployment::load(store)?;
+                let id = target.id;
+                let error = match orchestrator.transition(&target) {
+                    Ok(()) => {
+                        retries.clear();
+                        delays.retain(|name, _| orchestrator.running.contains_key(name));
+                        if deployment.config.maintenance != target.config.maintenance {
+                            maintenance = target
+                                .config
+                                .maintenance
+                                .next()?
+                                .map(|delay| Instant::now() + delay);
+                        }
+                        deployment = target;
+                        None
+                    }
+                    Err(error) => {
+                        log(
+                            store,
+                            &message!(
+                                "Could not apply deployment: {error}",
+                                "应用部署失败：{error}"
+                            ),
+                        );
+                        Some(error.to_string())
+                    }
+                };
+                report(store, id, None, error)?;
             }
             Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(Exit::Stop),
             Ok(Event::Restart) => return Ok(Exit::Restart),
@@ -803,6 +826,77 @@ impl Drop for Orchestrator<'_> {
 }
 
 impl Orchestrator<'_> {
+    fn boot(&mut self) -> Result<Deployment> {
+        let store = self.store;
+        let lock = store.lock_file()?;
+        let ownership = lock.try_lock();
+        let previous = Deployment::load(store)?;
+        let id = previous.id;
+        if id.is_nil() || previous.current() {
+            self.transition(&previous)?;
+            report(store, id, None, None)?;
+            return Ok(previous);
+        }
+
+        // A foreground start or restart holds the configuration lock until this request completes.
+        match ownership {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock)
+                if Status::read(store)?.is_some_and(|s| s.id == id && s.activity.is_some()) => {}
+            Err(error) => return Err(error.into()),
+        }
+        report(
+            store,
+            id,
+            Some(tr("Generating deployment", "生成部署").to_owned()),
+            None,
+        )?;
+        let mut restored = None;
+        let result = store.apply(
+            &previous,
+            id,
+            self.progress,
+            |_, _| Ok(()),
+            |_, target, _| {
+                let result = self.transition(target);
+                restored = Some(result.is_ok() && !target.current());
+                result
+            },
+        );
+        let (deployment, warning) = match result {
+            Ok(((), target)) => (target, None),
+            Err(error) => {
+                self.progress.check()?;
+                let warning = match restored {
+                    None => {
+                        self.transition(&previous).map_err(|cause| {
+                            message!(
+                                "{error}; could not start the previous deployment: {cause}",
+                                "{error}；无法启动此前部署：{cause}"
+                            )
+                        })?;
+                        message!(
+                            "Using the previous deployment: {error}",
+                            "已沿用此前部署：{error}"
+                        )
+                    }
+                    Some(true) => error.to_string(),
+                    Some(false) => return Err(error),
+                };
+                log(store, &warning);
+                (previous, Some(warning))
+            }
+        };
+        Status {
+            id,
+            restored: warning.is_some(),
+            error: warning,
+            ..Default::default()
+        }
+        .save(store)?;
+        Ok(deployment)
+    }
+
     fn transition(&mut self, target: &Deployment) -> Result<()> {
         let changed: BTreeSet<_> = target
             .units
@@ -1104,17 +1198,13 @@ fn kill(pid: u32) {
 }
 
 fn report(store: &Store, id: Uuid, activity: Option<String>, error: Option<String>) -> Result<()> {
-    store.write(&store.directory.join("status.json"), |file| {
-        serde_json::to_writer(
-            file,
-            &Status {
-                id,
-                activity,
-                error,
-            },
-        )?;
-        Ok(())
-    })
+    Status {
+        id,
+        activity,
+        error,
+        restored: false,
+    }
+    .save(store)
 }
 
 // Waiting clients learn from the status file when the service stops before applying their deployment.

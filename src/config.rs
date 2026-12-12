@@ -294,18 +294,18 @@ impl Store {
         Ok(config)
     }
 
-    pub fn lock(&self) -> Result<File> {
+    pub(crate) fn lock_file(&self) -> Result<File> {
         self.create_dir(&self.directory)?;
-        let path = self.directory.join("config.lock");
-        let mut options = OpenOptions::new();
-        options.read(true).write(true);
-        let lock = match options.create_new(true).open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                options.create_new(false).open(&path)?
-            }
-            Err(error) => return Err(error.into()),
-        };
+        Ok(OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.directory.join("config.lock"))?)
+    }
+
+    pub fn lock(&self) -> Result<File> {
+        let lock = self.lock_file()?;
         lock.lock()?;
         Ok(lock)
     }
@@ -316,8 +316,26 @@ impl Store {
         change: impl FnOnce(&mut Config, &mut Resources) -> Result<T>,
     ) -> Result<T> {
         let _lock = self.lock()?;
-        progress.check()?;
         let previous = service::Deployment::load(self)?;
+        let (result, _) = self.apply(
+            &previous,
+            Uuid::new_v4(),
+            progress,
+            change,
+            |from, to, progress| service::switch(self, from, to, progress),
+        )?;
+        Ok(result)
+    }
+
+    pub(crate) fn apply<T>(
+        &self,
+        previous: &service::Deployment,
+        id: Uuid,
+        progress: &Progress,
+        change: impl FnOnce(&mut Config, &mut Resources) -> Result<T>,
+        mut switch: impl FnMut(&service::Deployment, &service::Deployment, &Progress) -> Result<()>,
+    ) -> Result<(T, service::Deployment)> {
+        progress.check()?;
         let mut config = self.load()?;
         let selected = Resources::load(self)?;
         let mut resources = selected.clone();
@@ -326,7 +344,7 @@ impl Store {
         config.prune(&objects)?;
         config.validate()?;
         config.maintenance.next()?;
-        let (prepared, target) = if resources.components.get(&Component::SingBox)
+        let (prepared, mut target) = if resources.components.get(&Component::SingBox)
             == selected.components.get(&Component::SingBox)
             && let Some(target) = previous.reuse(self, &config, &resources)?
         {
@@ -340,7 +358,7 @@ impl Store {
                 &mut resources,
                 prepared.as_ref(),
                 coverage,
-                &previous,
+                previous,
                 progress,
             )?;
             for (&uuid, used) in &target.config.keys {
@@ -349,7 +367,8 @@ impl Store {
             }
             (prepared, target)
         };
-        service::check(&previous, &target, progress)?;
+        target.id = id;
+        service::check(previous, &target, progress)?;
         let path = self.directory.join("config.json");
         let mut directories = previous.directories();
         let mut used = target.directories();
@@ -360,7 +379,7 @@ impl Store {
         target.save(self)?;
         let mut selection_saved = false;
         let applied = (|| -> Result<()> {
-            service::switch(self, &previous, &target, progress)?;
+            switch(previous, &target, progress)?;
             if resources != selected {
                 resources.save(self)?;
                 selection_saved = true;
@@ -376,7 +395,7 @@ impl Store {
             let step = progress.activity(tr("Restoring deployment", "恢复部署"));
             let recovery = previous
                 .save(self)
-                .and_then(|()| service::switch(self, &target, &previous, &Progress::default()));
+                .and_then(|()| switch(&target, previous, &Progress::default()));
             if recovery.is_err()
                 && let Some(prepared) = prepared
             {
@@ -433,7 +452,7 @@ impl Store {
                 );
             }
         }
-        Ok(result)
+        Ok((result, target))
     }
 
     fn remove_directory(&self, directory: &Path) -> std::io::Result<()> {
