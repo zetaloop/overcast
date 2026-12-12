@@ -1435,6 +1435,12 @@ impl Core {
                 .transport()
                 .unwrap_or(&crate::transport::Transport::Default),
         )?;
+        input.ech(self, connection.tls())?;
+        if let Some(crate::transport::Transport::XHttp(x)) = connection.transport()
+            && let Some(download) = &x.download
+        {
+            input.download().ech(self, download.security.tls())?;
+        }
         match self {
             Self::Xray => xray::outbound(connection, input),
             Self::SingBox => singbox::outbound(connection, input, globals),

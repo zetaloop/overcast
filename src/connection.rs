@@ -336,6 +336,13 @@ impl Connection {
         })
     }
 
+    pub(crate) fn tls(&self) -> Option<&Tls> {
+        match self {
+            Self::Hysteria2(v) => Some(&v.tls),
+            _ => self.security().and_then(Security::tls),
+        }
+    }
+
     pub fn multiplex(&self) -> Option<&crate::multiplex::Client> {
         match self {
             Self::Direct(_) | Self::Hysteria2(_) | Self::AnyTls(_) | Self::Warp(_) => None,
@@ -421,10 +428,7 @@ impl Connection {
 
     pub fn validate(&self) -> Result<()> {
         self.check_stack()?;
-        if let Some(tls) = match self {
-            Self::Hysteria2(v) => Some(&v.tls),
-            _ => self.security().and_then(Security::tls),
-        } {
+        if let Some(tls) = self.tls() {
             tls.materials()?;
         }
         if let Some(Transport::XHttp(x)) = self.transport()

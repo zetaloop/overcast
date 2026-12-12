@@ -16,6 +16,7 @@ use crate::{
 pub(crate) struct Handshake {
     pub encryption: bool,
     pub signature: bool,
+    pub ech: bool,
 }
 
 impl From<&Inbound> for Handshake {
@@ -26,6 +27,7 @@ impl From<&Inbound> for Handshake {
                 .security
                 .reality()
                 .is_some_and(|value| value.signature),
+            ech: source.security.tls().is_some_and(|tls| tls.ech.is_some()),
         }
     }
 }
@@ -47,6 +49,30 @@ impl<'a> From<&'a Store> for Input<'a> {
 }
 
 impl Input<'_> {
+    pub(super) fn ech(self, core: Core, tls: Option<&crate::connection::Tls>) -> Result<()> {
+        let Some(ech) = tls.and_then(|tls| tls.ech.as_ref()) else {
+            return Ok(());
+        };
+        if ech.config.is_some() || self.pending.is_some_and(|pending| pending.ech) {
+            return Ok(());
+        }
+        let resolver = ech
+            .query_name
+            .as_deref()
+            .is_some_and(|name| name.contains("://"));
+        match (core, resolver) {
+            (Core::Xray, false) => super::unsupported(tr(
+                "Xray requires a DNS server URL for ECH queries",
+                "Xray 查询 ECH 需要 DNS 服务器地址",
+            )),
+            (Core::SingBox | Core::Mihomo, true) => super::unsupported(tr(
+                "This core expects an ECH query name, not a DNS server URL",
+                "此核心的 ECH 查询名称需填写域名",
+            )),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn download(self) -> Self {
         Self {
             pending: self.pending.map(|_| Handshake::default()),

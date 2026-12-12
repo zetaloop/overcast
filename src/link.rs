@@ -600,6 +600,28 @@ pub fn host(url: &Url) -> Result<String> {
     )
 }
 
+fn ech(value: String) -> Ech {
+    if value.is_empty() {
+        Ech::default()
+    } else if value.trim_start().starts_with("-----BEGIN ")
+        || decode(&value).is_ok_and(|bytes| {
+            bytes.split_first_chunk().is_some_and(|(length, configs)| {
+                usize::from(u16::from_be_bytes(*length)) == configs.len()
+            })
+        })
+    {
+        Ech {
+            config: Some(crate::security::Material::Inline(value)),
+            query_name: None,
+        }
+    } else {
+        Ech {
+            config: None,
+            query_name: Some(value),
+        }
+    }
+}
+
 pub fn security(query: &mut BTreeMap<String, String>, default: bool) -> Result<Security> {
     let security = query
         .remove("security")
@@ -685,12 +707,7 @@ pub fn security(query: &mut BTreeMap<String, String>, default: bool) -> Result<S
             tls.verify_certificate = Some(verify);
         }
     }
-    if let Some(value) = query.remove("ech") {
-        tls.ech = Some(Ech {
-            config: Some(crate::security::Material::Inline(value)),
-            ..Ech::default()
-        });
-    }
+    tls.ech = query.remove("ech").map(ech);
     let reality = crate::reality::Client {
         public_key: query.remove("pbk").unwrap_or_default(),
         short_id: query.remove("sid").unwrap_or_default(),
@@ -1118,7 +1135,7 @@ fn security_options(mut values: Map<String, Value>, reality: bool) -> Result<Sec
             output.insert("system_roots".to_owned(), value);
         }
         if let Some(value) = values.remove("echConfigList") {
-            output.insert("ech".to_owned(), json!({"config": value}));
+            output.insert("ech".to_owned(), json!(ech(serde_json::from_value(value)?)));
         }
         if let Some(certificates) = values.remove("certificates") {
             let mut trust = Vec::new();
