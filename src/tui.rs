@@ -371,8 +371,12 @@ impl Screen {
         self.draw(menu.title, &lines, &[(row, highlight)], cursor)
     }
 
-    pub fn view(&mut self, title: &str, reader: impl std::io::Read + std::io::Seek) -> Result<()> {
-        let mut log = log::Log::new(reader);
+    pub fn view<R: std::io::Read + std::io::Seek>(
+        &mut self,
+        title: &str,
+        open: impl Fn() -> std::io::Result<R>,
+    ) -> Result<()> {
+        let mut log = log::Log::new(open()?);
         let mut key = Some(KeyCode::End);
         let back = [Item::new("back", tr("Back", "返回").stylized())];
         let mut notice = String::new();
@@ -417,6 +421,10 @@ impl Screen {
                     | KeyCode::Enter
                     | KeyCode::Right
                     | KeyCode::Char(' ') => return Ok(()),
+                    KeyCode::End => {
+                        log = log::Log::new(open()?);
+                        key = Some(KeyCode::End);
+                    }
                     _ => key = Some(event.code),
                 }
             }

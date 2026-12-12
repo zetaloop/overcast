@@ -356,7 +356,7 @@ impl Unit {
     }
 }
 
-pub fn logs(screen: &mut Screen, store: &Store) -> Result<()> {
+fn log_paths(store: &Store) -> Result<Vec<PathBuf>> {
     let directory = store.directory.join("logs");
     let mut paths = Vec::new();
     match fs::read_dir(&directory) {
@@ -376,15 +376,19 @@ pub fn logs(screen: &mut Screen, store: &Store) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     paths.sort();
-    if paths.is_empty() {
-        return screen.view(
-            tr("Logs", "日志"),
-            std::io::Cursor::new(tr("No logs yet", "尚无日志")),
-        );
-    }
+    Ok(paths)
+}
+
+pub fn logs(screen: &mut Screen, store: &Store) -> Result<()> {
+    let mut paths = log_paths(store)?;
     let mut selected = 0;
     let mut notice = String::new();
     loop {
+        if paths.is_empty() {
+            return screen.view(tr("Logs", "日志"), || {
+                Ok(std::io::Cursor::new(tr("No logs yet", "尚无日志")))
+            });
+        }
         let items: Vec<_> = paths
             .iter()
             .map(|path| {
@@ -409,12 +413,15 @@ pub fn logs(screen: &mut Screen, store: &Store) -> Result<()> {
             Action::Back => return Ok(()),
             Action::Select if selected == paths.len() => return Ok(()),
             Action::Select => {
-                let title = paths[selected].file_name().unwrap().to_string_lossy();
-                notice = fs::File::open(&paths[selected])
-                    .map_err(Into::into)
-                    .and_then(|file| screen.view(&title, file))
+                let path = &paths[selected];
+                let title = path.file_name().unwrap().to_string_lossy();
+                notice = screen
+                    .view(&title, || fs::File::open(path))
                     .err()
                     .map_or_else(String::new, |error| error.to_string());
+                let current = log_paths(store)?;
+                selected = current.binary_search(path).unwrap_or_else(|index| index);
+                paths = current;
             }
             _ => {}
         }
