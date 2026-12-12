@@ -1,4 +1,5 @@
 use crate::language::{message, text as tr};
+mod log;
 #[cfg(target_os = "macos")]
 mod macos;
 mod startup;
@@ -19,8 +20,8 @@ pub(crate) use platform::running;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Write},
+    fs,
+    io::ErrorKind,
     path::PathBuf,
     process::Command,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -364,7 +365,8 @@ pub fn logs(screen: &mut Screen, store: &Store) -> Result<()> {
                 let entry = entry?;
                 let path = entry.path();
                 if entry.file_type()?.is_file()
-                    && path.extension().is_some_and(|extension| extension == "log")
+                    && (path.extension().is_some_and(|extension| extension == "log")
+                        || path.as_os_str().as_encoded_bytes().ends_with(b".log.1"))
                 {
                     paths.push(path);
                 }
@@ -592,6 +594,7 @@ struct Process {
     generation: u64,
     started: Instant,
     done: Receiver<String>,
+    logging: thread::JoinHandle<()>,
     exit: Option<String>,
 }
 
@@ -702,6 +705,7 @@ fn orchestrate(
                             process.status().expect("missing exit status")
                         ),
                     );
+                    let _ = process.logging.join();
                     delays.insert(name.clone(), delay);
                     retries.insert(name, Instant::now() + delay);
                 }
@@ -915,7 +919,7 @@ impl Orchestrator<'_> {
         let logs = self.store.directory.join("logs");
         self.store.create_dir(&logs)?;
         let mut command = unit.command(false);
-        let startup = startup::Startup::prepare(
+        let (mut startup, logging) = startup::Startup::prepare(
             unit,
             &mut command,
             logs.join(format!("{}.log", unit.name)),
@@ -951,9 +955,10 @@ impl Orchestrator<'_> {
             generation,
             started: Instant::now(),
             done,
+            logging,
             exit: None,
         };
-        if let Err(error) = self.progress.until(|| {
+        let result = self.progress.until(|| {
             let desired = Deployment::load(self.store)?;
             if !desired.units.contains(unit) {
                 return Err(std::io::Error::new(
@@ -963,7 +968,9 @@ impl Orchestrator<'_> {
                 .into());
             }
             startup.ready(process.status())
-        }) {
+        });
+        drop(startup);
+        if let Err(error) = result {
             process.stop();
             return Err(message!(
                 "Could not start {}: {error}",
@@ -1009,6 +1016,7 @@ impl Process {
                 let _ = self.done.recv();
             }
         }
+        let _ = self.logging.join();
     }
 }
 
@@ -1085,17 +1093,13 @@ fn finish(store: &Store, result: Result<()>) -> Result<()> {
 
 fn log(store: &Store, message: &str) {
     let logs = store.directory.join("logs");
-    if store.create_dir(&logs).is_ok()
-        && let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(logs.join("overcast.log"))
+    let time = humantime::format_rfc3339_seconds(std::time::SystemTime::now());
+    let line = format!("{time} {message}\n");
+    if let Err(error) = fs::create_dir_all(&logs)
+        .and_then(|()| log::Log::open(logs.join("overcast.log")))
+        .and_then(|mut log| log.append(line.as_bytes()))
     {
-        let _ = writeln!(
-            file,
-            "{} {message}",
-            humantime::format_rfc3339_seconds(std::time::SystemTime::now())
-        );
+        eprintln!("{error}: {message}");
     }
 }
 
