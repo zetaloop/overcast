@@ -17,7 +17,7 @@ use crate::{
     config::Store,
     connection::{FastOpen, SocketOption},
     endpoint::Endpoint,
-    form::{self, Value, choices, fields},
+    form::{self, Form, Value, choices, fields},
     native::stack::Stack,
     transport::Transport,
     tui::{Action, Item, Menu, Screen},
@@ -190,6 +190,11 @@ impl Inbound {
             reality.use_names();
             let allowed = reality.fields_for(value.core);
             form::retain(reality.as_mut(), allowed);
+        }
+        if let Security::Tls(tls) = &mut value.security
+            && !tls.public(&value.listen.host)
+        {
+            tls.challenge = Default::default();
         }
         value.users = value.system_users();
         if value.users || value.protocol.credential().is_none() {
@@ -645,6 +650,7 @@ impl Default for Socks {
 #[serde(default, deny_unknown_fields)]
 pub struct Tls {
     pub server_name: Option<String>,
+    pub challenge: crate::certificate::Challenge,
     pub alpn: Vec<String>,
     pub min_version: Option<String>,
     pub max_version: Option<String>,
@@ -661,6 +667,13 @@ pub struct Tls {
     pub kernel_rx: Option<bool>,
     pub key_log: Option<String>,
     pub ech: Option<Ech>,
+}
+
+impl Tls {
+    fn public(&self, host: &str) -> bool {
+        crate::certificate::server_name(self.server_name.as_deref(), host)
+            .is_ok_and(|name| crate::certificate::public(&name))
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
@@ -1024,7 +1037,14 @@ fn edit(
                             screen,
                             &title,
                             &inbound.securities(),
-                            form::edit,
+                            |screen, title, tls| {
+                                form::scoped(screen, title, tls, |tls| {
+                                    let public = tls.public(&inbound.listen.host);
+                                    let mut fields = tls.fields(Tls::default());
+                                    fields.retain(|field| public || field.key() != "challenge");
+                                    fields
+                                })
+                            },
                             |screen, title, reality| {
                                 reality.use_names();
                                 let allowed = reality.fields_for(inbound.core);
@@ -1312,6 +1332,7 @@ fields!(Socks {
 
 fields!(Tls {
     server_name: ("Server name", "服务名"),
+    challenge: ("Certificate validation", "证书验证"),
     alpn: "ALPN",
     min_version: ("Minimum version", "最低版本"),
     max_version: ("Maximum version", "最高版本"),

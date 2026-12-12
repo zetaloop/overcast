@@ -233,14 +233,10 @@ pub fn prepare(
         .iter()
         .map(|listener| listener.binding.clone())
         .collect();
-    let mut http = binding::Binding::local(80, BTreeSet::from([graph::Network::Tcp]))?;
-    http.address = binding::Address::Any;
-    if members.iter().any(|member| {
-        let source = graph.entries[member.entry].inbound;
-        matches!(source.security, crate::inbound::Security::Tls(_))
-    }) {
-        builder.reserved.push(http.clone());
-    }
+    let mut validation = binding::Binding::local(80, BTreeSet::from([graph::Network::Tcp]))?;
+    validation.address = binding::Address::Any;
+    validation.ports.insert(443);
+    builder.reserved.push(validation.clone());
     let mut internal = HashMap::new();
     let mut current = 0;
     while current < listeners.len() {
@@ -329,6 +325,7 @@ pub fn prepare(
         .collect();
     let step = progress.activity(tr("Generating core configurations", "生成核心配置"));
     let mut receivers = Vec::new();
+    let mut certificates = BTreeMap::new();
     for (index, listener) in listeners.iter_mut().enumerate() {
         progress.check()?;
         let sender = listener.source.core;
@@ -391,9 +388,9 @@ pub fn prepare(
         let service = builder.service(core, globals, BTreeMap::new());
         if matches!(inbound.security, crate::inbound::Security::Tls(_)) {
             for member in &listener.members {
-                builder.services[service]
-                    .certificates
-                    .insert(certificate::name(graph.entries[member.entry].inbound)?);
+                let source = graph.entries[member.entry].inbound;
+                let name = certificate::request(&mut certificates, source)?;
+                builder.services[service].certificates.insert(name);
             }
         }
         let mut tags = Vec::new();
@@ -639,27 +636,18 @@ pub fn prepare(
             }
         }
     }
-    let certificates: BTreeSet<_> = builder
-        .services
-        .iter()
-        .flat_map(|service| service.certificates.iter().cloned())
-        .collect();
     let caddy = if certificates.is_empty() {
         None
     } else {
-        if certificates.iter().any(|name| certificate::public(name))
-            && let Some(listener) = listeners
+        let occupied = [80, 443].map(|port| {
+            validation.ports = BTreeSet::from([port]);
+            listeners
                 .iter()
-                .find(|listener| listener.binding.overlaps(&http))
-        {
-            return Err(message!(
-                "Inbound {} overlaps TCP port 80 used for HTTP certificate validation",
-                "入站 {} 的监听与证书 HTTP 验证所需的 TCP 80 端口重叠",
-                listener.source.name
-            )
-            .into());
-        }
-        Some(builder.port("caddy", BTreeSet::from([graph::Network::Tcp]))?)
+                .find(|listener| listener.binding.overlaps(&validation))
+                .map(|listener| listener.source.name.as_str())
+        });
+        let port = builder.port("caddy", BTreeSet::from([graph::Network::Tcp]))?;
+        Some(certificate::config(store, &certificates, port, occupied)?)
     };
     progress.check()?;
     let id = Uuid::new_v4();
@@ -778,11 +766,11 @@ pub fn prepare(
             certificates: service.certificates,
         });
     }
-    if let Some(port) = caddy {
+    if let Some(config) = caddy {
         let working = directory.path().join("caddy");
         store.create_dir(&working)?;
         store.write(&working.join("config.json"), |file| {
-            serde_json::to_writer_pretty(file, &certificate::config(store, &certificates, port))?;
+            serde_json::to_writer_pretty(file, &config)?;
             Ok(())
         })?;
         state.instances.push(Instance {

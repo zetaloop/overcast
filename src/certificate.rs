@@ -1,6 +1,6 @@
 use crate::language::{message, text as tr};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     net::IpAddr,
@@ -11,18 +11,43 @@ use std::{
 
 use ipnetwork::IpNetwork;
 use notify::{RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Host;
 
-use crate::{Result, config::Store, inbound::Inbound, progress::Progress};
+use crate::{Result, config::Store, form::choices, inbound::Inbound, progress::Progress};
+
+#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum Challenge {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "http-01")]
+    Http,
+    #[serde(rename = "tls-alpn-01")]
+    TlsAlpn,
+}
+
+choices!(Challenge {
+    Auto: "auto" => ("Automatic", "自动"),
+    Http: "http-01" => "HTTP-01",
+    TlsAlpn: "tls-alpn-01" => "TLS-ALPN-01",
+});
 
 pub fn name(source: &Inbound) -> Result<String> {
-    let value = source
-        .security
-        .tls()
-        .and_then(|tls| tls.server_name.as_deref())
+    server_name(
+        source
+            .security
+            .tls()
+            .and_then(|tls| tls.server_name.as_deref()),
+        &source.listen.host,
+    )
+}
+
+pub fn server_name(server: Option<&str>, host: &str) -> Result<String> {
+    let value = server
         .filter(|value| !value.is_empty())
-        .unwrap_or(&source.listen.host)
+        .unwrap_or(host)
         .trim()
         .trim_end_matches('.');
     let address = value.trim_start_matches('[').trim_end_matches(']');
@@ -161,28 +186,93 @@ pub fn wait(
     })
 }
 
-pub fn config(store: &Store, names: &BTreeSet<String>, port: u16) -> Value {
-    let mut domains = Vec::new();
-    let mut ips = Vec::new();
+pub fn request(names: &mut BTreeMap<String, Challenge>, source: &Inbound) -> Result<String> {
+    let name = name(source)?;
+    let requested = source.security.tls().unwrap().challenge;
+    let current = names.entry(name.clone()).or_default();
+    if *current == Challenge::Auto {
+        *current = requested;
+    } else if requested != Challenge::Auto && *current != requested {
+        return Err(message!(
+            "Conflicting validation methods for certificate {name} on inbound {}",
+            "入站 {} 与其他入站为证书 {name} 指定了不同的验证方式",
+            source.name
+        )
+        .into());
+    }
+    Ok(name)
+}
+
+pub fn config(
+    store: &Store,
+    names: &BTreeMap<String, Challenge>,
+    port: u16,
+    [http, alpn]: [Option<&str>; 2],
+) -> Result<Value> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
     let mut local = Vec::new();
-    for name in names {
+    for (name, &challenge) in names {
         if !public(name) {
+            if challenge != Challenge::Auto {
+                return Err(message!(
+                    "Local certificate {name} does not use ACME validation",
+                    "本地证书 {name} 不使用 ACME 验证"
+                )
+                .into());
+            }
             local.push(name);
-        } else if name.parse::<IpAddr>().is_ok() {
-            ips.push(name);
-        } else {
-            domains.push(name);
+            continue;
         }
+        if name.starts_with("*.") {
+            return Err(message!(
+                "Wildcard certificate {name} requires DNS-01 validation",
+                "通配符证书 {name} 需要 DNS-01 验证"
+            )
+            .into());
+        }
+        let method = match (challenge, http, alpn) {
+            (Challenge::Auto, Some(a), Some(b)) => {
+                return Err(message!(
+                    "Cannot validate {name}: TCP 80 is used by {a} and TCP 443 by {b}",
+                    "无法验证 {name}：{a} 使用了 TCP 80，{b} 使用了 TCP 443"
+                )
+                .into());
+            }
+            (Challenge::Http, Some(inbound), _) => {
+                return Err(message!(
+                    "HTTP-01 for {name} requires TCP 80, used by {inbound}",
+                    "{name} 的 HTTP-01 验证需要 TCP 80，已由入站 {inbound} 使用"
+                )
+                .into());
+            }
+            (Challenge::TlsAlpn, _, Some(inbound)) => {
+                return Err(message!(
+                    "TLS-ALPN-01 for {name} requires TCP 443, used by {inbound}",
+                    "{name} 的 TLS-ALPN-01 验证需要 TCP 443，已由入站 {inbound} 使用"
+                )
+                .into());
+            }
+            (Challenge::Auto, Some(_), _) => Challenge::TlsAlpn,
+            (Challenge::Auto, _, Some(_)) => Challenge::Http,
+            _ => challenge,
+        };
+        groups
+            .entry((name.parse::<IpAddr>().is_ok(), method))
+            .or_default()
+            .push(name);
     }
     let mut policies = Vec::new();
-    for (subjects, mut issuer) in [
-        (domains, json!({"module": "acme"})),
-        (ips, json!({"module": "acme", "profile": "shortlived"})),
-    ] {
-        if !subjects.is_empty() {
-            issuer["challenges"] = json!({"tls-alpn": {"disabled": true}});
-            policies.push(json!({"subjects": subjects, "issuers": [issuer]}));
+    for ((ip, method), subjects) in groups {
+        let mut issuer = json!({"module": "acme"});
+        if ip {
+            issuer["profile"] = json!("shortlived");
         }
+        match method {
+            Challenge::Auto => {}
+            Challenge::Http => issuer["challenges"] = json!({"tls-alpn": {"disabled": true}}),
+            Challenge::TlsAlpn => issuer["challenges"] = json!({"http": {"disabled": true}}),
+        }
+        policies.push(json!({"subjects": subjects, "issuers": [issuer]}));
     }
     if !local.is_empty() {
         policies.push(json!({"subjects": local, "issuers": [{"module": "internal"}]}));
@@ -190,7 +280,7 @@ pub fn config(store: &Store, names: &BTreeSet<String>, port: u16) -> Value {
     let mut output = json!({
         "admin": {"listen": format!("127.0.0.1:{port}"), "config": {"persist": false}},
         "storage": {"module": "file_system", "root": store.directory.join("caddy")},
-        "apps": {"tls": {"certificates": {"automate": names}, "automation": {"policies": policies}}},
+        "apps": {"tls": {"certificates": {"automate": names.keys().collect::<Vec<_>>()}, "automation": {"policies": policies}}},
     });
     #[cfg(windows)]
     {
@@ -202,7 +292,7 @@ pub fn config(store: &Store, names: &BTreeSet<String>, port: u16) -> Value {
         output["apps"]["pki"] =
             json!({"certificate_authorities": {"local": {"install_trust": false}}});
     }
-    output
+    Ok(output)
 }
 
 fn safe(name: &str) -> String {

@@ -396,6 +396,10 @@ pub fn build(
     for (index, entry) in graph.entries.iter().enumerate() {
         progress.check()?;
         let mut source = entry.inbound.clone();
+        if let crate::inbound::Security::Tls(tls) = &mut source.security {
+            // The issuer combines validation requests across all listeners for the same name.
+            tls.challenge = Default::default();
+        }
         if !source.listen.enabled {
             source.listen.address = "127.0.0.1".to_owned();
             source.listen.socket = Default::default();
