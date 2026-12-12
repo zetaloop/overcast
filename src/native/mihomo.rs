@@ -755,7 +755,9 @@ pub fn client_tls(
         }
     }
     options.take("certificates");
-    if !source.certificates.is_empty() {
+    let trust = if source.certificates.is_empty() {
+        Value::Null
+    } else {
         let Some(trust) = source
             .certificates
             .iter()
@@ -767,15 +769,15 @@ pub fn client_tls(
                 "Mihomo 的出站信任库使用证书正文，不支持文件路径",
             ));
         };
-        let value = json!({"custom-certifactes": trust});
-        if globals.get("tls").is_some_and(|current| current != &value) {
-            return unsupported(tr(
-                "Mihomo upload and download connections must share a trust store",
-                "Mihomo 同一连接的上传与下载使用共同的证书信任库",
-            ));
-        }
-        globals.insert("tls".to_owned(), value);
+        json!({"custom-certifactes": trust})
+    };
+    if globals.get("tls").is_some_and(|current| current != &trust) {
+        return unsupported(tr(
+            "Mihomo upload and download connections must share a trust store",
+            "Mihomo 同一连接的上传与下载使用共同的证书信任库",
+        ));
     }
+    globals.insert("tls".to_owned(), trust);
     options.take("ech");
     if let Some(value) = &source.ech {
         if !v2ray && !matches!(kind, "hysteria2" | "anytls") {

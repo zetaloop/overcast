@@ -995,18 +995,38 @@ fn client_tls(
     }
     options.take("system_roots");
     options.take("certificates");
-    if source.system_roots.is_some() || !source.certificates.is_empty() {
+    let certs = &source.certificates;
+    let system = source.system_roots.unwrap_or(certs.is_empty());
+    if system && certs.is_empty() {
+        globals.insert("certificate".into(), Value::Null);
+    } else if !system
+        && !certs.is_empty()
+        && source.certificate_sha256.is_empty()
+        && source.public_key_sha256.is_empty()
+        && (certs.len() == 1 || certs.iter().all(|cert| cert.inline().is_some()))
+    {
+        if let [cert] = certs.as_slice() {
+            output.insert(
+                cert.field("certificate", "certificate_path").into(),
+                cert.native(input.directory),
+            );
+        } else {
+            certificates(
+                &mut output,
+                certs,
+                "certificate",
+                "certificate_path",
+                input.directory,
+            );
+        }
+    } else {
         let mut trust = Map::from_iter([(
             "store".into(),
-            json!(if source.system_roots == Some(true) {
-                "system"
-            } else {
-                "none"
-            }),
+            json!(if system { "system" } else { "none" }),
         )]);
         certificates(
             &mut trust,
-            &source.certificates,
+            certs,
             "certificate",
             "certificate_path",
             input.directory,

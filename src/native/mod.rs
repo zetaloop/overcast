@@ -711,6 +711,8 @@ pub fn prepare(
         store.create_dir(&working)?;
         let file = format!("{name}/config.json");
         let mut output = service.globals;
+        // A null requirement reserves the core's default during instance selection.
+        output.retain(|_, value| !value.is_null());
         let mut environment = service.environment;
         let mut assets = Vec::new();
         match service.core {

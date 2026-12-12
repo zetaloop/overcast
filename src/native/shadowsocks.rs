@@ -261,6 +261,8 @@ pub fn plugin(
                 if let Some(raw) = raw {
                     globals.insert("tls".to_owned(), json!({"custom-certifactes": [raw]}));
                 }
+            } else if core == Core::SingBox && tls && cert.is_none() && raw.is_none() {
+                globals.insert("certificate".into(), Value::Null);
             }
             (
                 "v2ray-plugin",
@@ -420,6 +422,9 @@ pub fn plugin(
                 json!(value)
             };
             options.insert(key, value);
+        }
+        if name == "restls" || options.get("tls").is_some_and(|v| v != false) {
+            globals.entry("tls").or_insert(Value::Null);
         }
         output.insert("plugin".to_owned(), json!(name));
         output.insert("plugin-opts".to_owned(), json!(options));
