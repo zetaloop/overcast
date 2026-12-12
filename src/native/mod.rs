@@ -248,48 +248,18 @@ pub fn prepare(
         let mut targets = BTreeSet::new();
         for member in &listeners[current].members {
             let entry = &graph.entries[member.entry];
-            for account in entry
-                .accounts
-                .iter()
-                .filter(|account| member.carries(account.network))
-            {
-                targets.extend(account.rules.iter().filter_map(|rule| {
-                    if let Destination::Inbound(uuid) = rule.destination {
-                        Some((uuid, account.network, Layer::Transport))
-                    } else {
-                        None
-                    }
-                }));
-            }
             targets.extend(
                 entry
-                    .inbound
-                    .protocol
-                    .fallbacks()
+                    .targets
                     .iter()
-                    .filter_map(|fallback| {
-                        if let endpoint::Endpoint::Inbound(uuid) = fallback.target {
-                            Some((uuid, graph::Network::Tcp, Layer::Protocol))
-                        } else {
-                            None
-                        }
+                    .copied()
+                    .filter(|&(_, network, layer)| {
+                        layer == Layer::Protocol || member.carries(network)
                     }),
             );
         }
         for (uuid, network, layer) in targets {
             if internal.contains_key(&(uuid, network, layer)) {
-                continue;
-            }
-            if layer == Layer::Protocol
-                && !graph.reaches(
-                    uuid,
-                    network,
-                    layer,
-                    |core, destination, network, payload| {
-                        builder.available(core, destination, network, payload)
-                    },
-                )?
-            {
                 continue;
             }
             let member = members.iter().find(|member| {

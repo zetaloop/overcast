@@ -1,5 +1,5 @@
 use crate::language::{message, text as tr};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -33,6 +33,7 @@ pub struct Graph<'a> {
 pub struct Entry<'a> {
     pub inbound: &'a Inbound,
     pub accounts: Vec<Account<'a>>,
+    pub targets: BTreeSet<(Uuid, Network, Layer)>,
 }
 
 pub struct Account<'a> {
@@ -69,16 +70,6 @@ impl Account<'_> {
 }
 
 impl Graph<'_> {
-    pub fn reaches(
-        &mut self,
-        uuid: Uuid,
-        network: Network,
-        layer: Layer,
-        mut reachable: impl FnMut(Core, Destination, Network, Payload) -> Result<bool>,
-    ) -> Result<bool> {
-        self.analysis.reaches(uuid, network, layer, &mut reachable)
-    }
-
     pub fn config(&self) -> &Config {
         self.analysis.config
     }
@@ -228,7 +219,16 @@ pub fn build<'a>(
     mut coverage: Option<&mut HashMap<Uuid, Coverage>>,
     mut reachable: impl FnMut(Core, Destination, Network, Payload) -> Result<bool>,
 ) -> Result<Option<Graph<'a>>> {
-    if config.inbounds.is_empty()
+    let mut pending = VecDeque::new();
+    let mut internal = HashMap::new();
+    for inbound in &config.inbounds {
+        if inbound.listen.enabled {
+            pending.push_back(inbound);
+        } else {
+            internal.insert(inbound.uuid, inbound);
+        }
+    }
+    if pending.is_empty()
         || config.users.is_empty()
             && config.inbounds.iter().all(|inbound| {
                 inbound.system_users()
@@ -244,7 +244,7 @@ pub fn build<'a>(
     }
     let mut conditions = Vec::new();
     let mut seen = HashSet::new();
-    let mut pending: Vec<_> = if config.inbounds.iter().any(|inbound| {
+    let mut rules: Vec<_> = if config.inbounds.iter().any(|inbound| {
         Payload::from(&inbound.protocol) == Payload::Proxy
             && !inbound.response_only()
             && (!inbound.system_users() || !config.users.is_empty())
@@ -253,15 +253,15 @@ pub fn build<'a>(
     } else {
         Vec::new()
     };
-    while let Some(rule) = pending.pop() {
+    while let Some(rule) = rules.pop() {
         collect(&rule.condition, &mut conditions, &mut seen);
-        pending.extend(&rule.children);
+        rules.extend(&rule.children);
     }
     let targets = Targets::load(store, geodata, conditions, progress)?;
     let mut graph = Analysis::new(&targets, config, progress)?;
     let step = progress.activity(tr("Analyzing routes", "分析分流"));
     let mut entries = Vec::new();
-    for inbound in &config.inbounds {
+    while let Some(inbound) = pending.pop_front() {
         progress.check()?;
         step.detail(&inbound.name);
         if !graph.enabled(inbound, &mut reachable)? {
@@ -373,8 +373,38 @@ pub fn build<'a>(
                 }
             }
         }
-        if !accounts.is_empty() || graph.fallbacks(inbound, &mut reachable)? {
-            entries.push(Entry { inbound, accounts });
+        let mut targets = BTreeSet::new();
+        for account in &accounts {
+            for rule in &account.rules {
+                if let Destination::Inbound(uuid) = rule.destination {
+                    targets.insert((uuid, account.network, Layer::Transport));
+                }
+            }
+        }
+        let mut active = !accounts.is_empty() || inbound.protocol.responds();
+        for fallback in inbound.protocol.fallbacks() {
+            match &fallback.target {
+                Endpoint::Block => {}
+                Endpoint::Address(address) => active |= !address.is_empty(),
+                Endpoint::Inbound(uuid) => {
+                    if graph.reaches(*uuid, Network::Tcp, Layer::Protocol, &mut reachable)? {
+                        targets.insert((*uuid, Network::Tcp, Layer::Protocol));
+                        active = true;
+                    }
+                }
+            }
+        }
+        if active {
+            pending.extend(
+                targets
+                    .iter()
+                    .filter_map(|(uuid, _, _)| internal.remove(uuid)),
+            );
+            entries.push(Entry {
+                inbound,
+                accounts,
+                targets,
+            });
         }
     }
     step.finish(message!("Inbounds: {}", "{} 个入口", entries.len()));
@@ -675,26 +705,6 @@ impl<'a> Analysis<'a> {
             scope.remainder = self.possible(remaining, inbound.core)?;
         }
         Ok(reachable)
-    }
-
-    fn fallbacks(
-        &mut self,
-        inbound: &Inbound,
-        reachable: &mut impl FnMut(Core, Destination, Network, Payload) -> Result<bool>,
-    ) -> Result<bool> {
-        for fallback in inbound.protocol.fallbacks() {
-            match &fallback.target {
-                Endpoint::Block => {}
-                Endpoint::Address(value) if !value.is_empty() => return Ok(true),
-                Endpoint::Address(_) => {}
-                Endpoint::Inbound(uuid) => {
-                    if self.reaches(*uuid, Network::Tcp, Layer::Protocol, reachable)? {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-        Ok(inbound.protocol.responds())
     }
 
     fn reaches(
