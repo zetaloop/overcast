@@ -1,3 +1,5 @@
+mod log;
+
 use crate::language::{message, text as tr};
 use std::{
     borrow::Cow,
@@ -369,32 +371,15 @@ impl Screen {
         self.draw(menu.title, &lines, &[(row, highlight)], cursor)
     }
 
-    pub fn view(&mut self, title: &str, text: &str) -> Result<()> {
-        let mut width = self.dimensions()?.cols as usize;
-        let wrap = |width| {
-            text.lines()
-                .flat_map(|line| wrap(line, width))
-                .map(StyleExt::stylized)
-                .collect::<Vec<_>>()
-        };
-        let mut lines = wrap(width);
-        if lines.is_empty() {
-            lines.push(tr("The log is empty", "日志为空").to_owned().stylized());
-        }
-        let mut first = lines.len().saturating_sub(1);
+    pub fn view(&mut self, title: &str, reader: impl std::io::Read + std::io::Seek) -> Result<()> {
+        let mut log = log::Log::new(reader);
+        let mut key = Some(KeyCode::End);
         let back = [Item::new("back", tr("Back", "返回").stylized())];
         let mut notice = String::new();
         while !self.exiting {
             let dimensions = self.dimensions()?;
-            if dimensions.cols as usize != width {
-                width = dimensions.cols as usize;
-                lines = wrap(width);
-                if lines.is_empty() {
-                    lines.push(tr("The log is empty", "日志为空").to_owned().stylized());
-                }
-                first = lines.len().saturating_sub(1);
-            }
-            let footer: Vec<_> = crate::input::wrap(&notice, width)
+            let width = dimensions.cols as usize;
+            let footer: Vec<_> = wrap(&notice, width)
                 .into_iter()
                 .map(|line| line.foreground(AnsiColor::BrightRed))
                 .chain([
@@ -405,9 +390,13 @@ impl Screen {
             let count = (dimensions.rows as usize)
                 .saturating_sub(footer.len() + 2)
                 .max(1);
-            let last = lines.len().saturating_sub(count);
-            first = first.min(last);
-            let mut page: Vec<_> = lines.iter().skip(first).take(count).cloned().collect();
+            let mut page: Vec<_> = log
+                .page(width, count, key.take())?
+                .map(|line| line.to_owned().stylized())
+                .collect();
+            if page.is_empty() {
+                page.push(tr("The log is empty", "日志为空").stylized());
+            }
             page.extend(footer);
             let row = page.len() - 1;
             self.draw(title, &page, &[(row, 0..page[row].content.len())], None)?;
@@ -421,20 +410,14 @@ impl Screen {
                 }
                 continue;
             }
-            if let Some(Event::Key(key)) = self.event(true)? {
-                match key.code {
+            if let Some(Event::Key(event)) = self.event(true)? {
+                match event.code {
                     KeyCode::Escape
                     | KeyCode::Left
                     | KeyCode::Enter
                     | KeyCode::Right
                     | KeyCode::Char(' ') => return Ok(()),
-                    KeyCode::Up => first = first.saturating_sub(1),
-                    KeyCode::Down => first = (first + 1).min(last),
-                    KeyCode::PageUp => first = first.saturating_sub(count),
-                    KeyCode::PageDown => first = (first + count).min(last),
-                    KeyCode::Home => first = 0,
-                    KeyCode::End => first = last,
-                    _ => {}
+                    _ => key = Some(event.code),
                 }
             }
         }

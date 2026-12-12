@@ -375,7 +375,10 @@ pub fn logs(screen: &mut Screen, store: &Store) -> Result<()> {
     }
     paths.sort();
     if paths.is_empty() {
-        return screen.view(tr("Logs", "日志"), tr("No logs yet", "尚无日志"));
+        return screen.view(
+            tr("Logs", "日志"),
+            std::io::Cursor::new(tr("No logs yet", "尚无日志")),
+        );
     }
     let mut selected = 0;
     let mut notice = String::new();
@@ -404,17 +407,12 @@ pub fn logs(screen: &mut Screen, store: &Store) -> Result<()> {
             Action::Back => return Ok(()),
             Action::Select if selected == paths.len() => return Ok(()),
             Action::Select => {
-                let bytes = match fs::read(&paths[selected]) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        notice = error.to_string();
-                        continue;
-                    }
-                };
-                let text = String::from_utf8_lossy(&bytes);
                 let title = paths[selected].file_name().unwrap().to_string_lossy();
-                screen.view(&title, &text)?;
-                notice.clear();
+                notice = fs::File::open(&paths[selected])
+                    .map_err(Into::into)
+                    .and_then(|file| screen.view(&title, file))
+                    .err()
+                    .map_or_else(String::new, |error| error.to_string());
             }
             _ => {}
         }
