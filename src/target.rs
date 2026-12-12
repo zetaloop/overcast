@@ -137,7 +137,13 @@ impl Targets {
             match &condition {
                 Condition::Ip(network) => ips.push((condition.clone(), vec![*network])),
                 Condition::Asn(number) => {
-                    ips.push((condition.clone(), asns.remove(number).unwrap()));
+                    let networks = asns.remove(number).unwrap();
+                    if networks.is_empty() {
+                        return Err(
+                            message!("Unknown ASN: AS{number}", "找不到 ASN：AS{number}").into(),
+                        );
+                    }
+                    ips.push((condition.clone(), networks));
                 }
                 Condition::Geoip(name) => {
                     let data = geoips
@@ -176,15 +182,16 @@ impl Targets {
                     let mut parts = name.split('@');
                     let tag = parts.next().unwrap();
                     let attributes: Vec<_> = parts.collect();
+                    let missing = || {
+                        message!(
+                            "Unknown GeoSite rule: {name}",
+                            "找不到 GeoSite 规则：{name}"
+                        )
+                    };
                     let site = sites
                         .iter()
                         .find(|site| site.name.eq_ignore_ascii_case(tag))
-                        .ok_or_else(|| {
-                            message!(
-                                "Unknown GeoSite rule: {name}",
-                                "找不到 GeoSite 规则：{name}"
-                            )
-                        })?;
+                        .ok_or_else(missing)?;
                     let mut entries = Vec::new();
                     for entry in &site.domains {
                         progress.check()?;
@@ -201,6 +208,9 @@ impl Targets {
                             }
                             entries.push(entry);
                         }
+                    }
+                    if !attributes.is_empty() && entries.is_empty() {
+                        return Err(missing().into());
                     }
                     domains.push((condition.clone(), entries));
                 }
