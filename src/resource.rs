@@ -1,11 +1,12 @@
 use crate::language::{message, text as tr};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     error::Error,
     fmt,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
+    path::PathBuf,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -40,6 +41,17 @@ impl Resources {
             serde_json::to_writer_pretty(file, self)?;
             Ok(())
         })
+    }
+
+    pub fn directories(&self, store: &Store) -> Result<BTreeSet<PathBuf>> {
+        let mut directories = BTreeSet::new();
+        for (&component, installed) in &self.components {
+            directories.insert(installed.directory(store, component)?);
+        }
+        if let Some(release) = self.geodata {
+            directories.insert(crate::geodata::Catalog::directory(store, release));
+        }
+        Ok(directories)
     }
 }
 

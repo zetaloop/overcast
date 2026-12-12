@@ -206,23 +206,29 @@ impl Registration {
 }
 
 fn register(store: &Store, progress: &Progress) -> Result<Registration> {
-    let resources = crate::resource::Resources::load(store)?;
-    let program = resources
-        .components
-        .get(&Component::Usque)
-        .map(|installed| Component::Usque.program(store, installed))
-        .transpose()?;
-    let program = match program {
-        Some(program) if program.try_exists()? => program,
-        _ => store.update(progress, |config, resources| {
-            Component::Usque.ensure(
-                store,
-                config.channel(Component::Usque),
-                resources,
-                progress,
-            )?;
-            Component::Usque.program(store, &resources.components[&Component::Usque])
-        })?,
+    let usque = || {
+        crate::resource::Resources::load(store)?
+            .components
+            .get(&Component::Usque)
+            .map(|installed| Component::Usque.program(store, installed))
+            .transpose()
+    };
+    let mut lock = store.lock()?;
+    let program = match usque()? {
+        Some(path) if path.try_exists()? => path,
+        _ => {
+            drop(lock);
+            store.update(progress, |config, resources| {
+                Component::Usque.ensure(
+                    store,
+                    config.channel(Component::Usque),
+                    resources,
+                    progress,
+                )
+            })?;
+            lock = store.lock()?;
+            usque()?.ok_or(tr("Missing usque executable", "缺少 usque 程序"))?
+        }
     };
     progress.check()?;
     let directory = tempfile::tempdir()?;
@@ -233,6 +239,7 @@ fn register(store: &Store, progress: &Progress) -> Result<Registration> {
         .arg(&file)
         .args(["register", "--accept-tos"])
         .output()?;
+    drop(lock);
     if !output.status.success() {
         return Err(message!(
             "WARP registration failed: {}{}",

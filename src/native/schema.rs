@@ -27,6 +27,7 @@ pub(crate) struct Fields(BTreeMap<String, BTreeSet<String>>);
 
 impl Schema {
     pub fn current(store: &Store) -> Result<Arc<Self>> {
+        let _lock = store.lock()?;
         Self::selected(store, &Resources::load(store)?)
     }
 

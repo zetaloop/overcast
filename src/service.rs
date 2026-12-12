@@ -229,7 +229,7 @@ impl Deployment {
             .find(|unit| unit.component == Component::SingBox)
         {
             Some(unit) => Schema::read(unit.program.clone()),
-            None => Schema::current(store),
+            None => Schema::selected(store, &Resources::load(store)?),
         }
     }
 

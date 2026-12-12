@@ -82,11 +82,15 @@ struct Candidate {
 }
 
 impl Installed {
-    fn directory(&self, parent: &Path) -> PathBuf {
-        match &self.cloudflare {
-            Some(version) => parent.join(format!("{}-cloudflare-{version}", self.asset)),
+    pub fn directory(&self, store: &Store, component: Component) -> Result<PathBuf> {
+        let parent = component.directory(store, &self.tag)?;
+        Ok(match &self.cloudflare {
+            Some(version) => {
+                semver::Version::parse(version.trim_start_matches('v'))?;
+                parent.join(format!("{}-cloudflare-{version}", self.asset))
+            }
             None => parent.join(self.asset.to_string()),
-        }
+        })
     }
 }
 
@@ -199,8 +203,7 @@ impl Component {
     }
 
     pub fn program(self, store: &Store, installed: &Installed) -> Result<PathBuf> {
-        let parent = self.directory(store, &installed.tag)?;
-        Ok(installed.directory(&parent).join(&installed.path))
+        Ok(installed.directory(store, self)?.join(&installed.path))
     }
 
     pub fn ensure(
@@ -490,14 +493,14 @@ impl Component {
             path: PathBuf::new(),
             cloudflare: candidate.cloudflare.clone(),
         };
-        let parent = self.directory(store, &release.tag_name)?;
-        let directory = installed.directory(&parent);
+        let directory = installed.directory(store, self)?;
         if !directory.try_exists()? {
-            store.create_dir(&parent)?;
-            let unpacked = tempdir_in(&parent)?;
+            let parent = directory.parent().unwrap();
+            store.create_dir(parent)?;
+            let unpacked = tempdir_in(parent)?;
             if let Some(plugin) = &candidate.cloudflare {
                 let base = current.map(|v| self.program(store, v)).transpose()?;
-                let stage = tempdir_in(&parent)?;
+                let stage = tempdir_in(parent)?;
                 let binary = if let Some(path) = base
                     && path.try_exists()?
                 {

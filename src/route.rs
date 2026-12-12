@@ -303,8 +303,12 @@ fn select_target(screen: &mut Screen, store: &Store) -> Result<Option<Condition>
                     tr("Reading routing data", "读取规则数据"),
                     "",
                     |progress| {
-                        let mut release = crate::resource::Resources::load(store)?.geodata;
-                        Catalog::ensure(store, &mut release, progress)
+                        let lock = store.lock()?;
+                        if let Some(release) = crate::resource::Resources::load(store)?.geodata {
+                            return Catalog::load(store, release);
+                        }
+                        drop(lock);
+                        Catalog::update(store, progress)
                     },
                 )?),
             };

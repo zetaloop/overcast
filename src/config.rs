@@ -352,7 +352,11 @@ impl Store {
         service::check(&previous, &target, progress)?;
         let path = self.directory.join("config.json");
         let mut directories = previous.directories();
-        let used = target.directories();
+        let mut used = target.directories();
+        if resources != selected {
+            directories.extend(selected.directories(self)?);
+            used.extend(resources.directories(self)?);
+        }
         target.save(self)?;
         let mut selection_saved = false;
         let applied = (|| -> Result<()> {
@@ -420,28 +424,33 @@ impl Store {
             prepared.keep();
         }
         for directory in directories.difference(&used) {
-            if let Err(error) = fs::remove_dir_all(directory)
+            if let Err(error) = self.remove_directory(directory)
                 && error.kind() != ErrorKind::NotFound
             {
                 progress.warn(
-                    tr("Could not remove the old configuration", "清理旧配置失败"),
+                    tr("Could not remove unused files", "清理旧文件失败"),
                     &message!("{}: {error}", "{}：{error}", directory.display()),
-                );
-            }
-            if let Some(parent) = directory.parent()
-                && let Err(error) = fs::remove_dir(parent)
-                && !matches!(
-                    error.kind(),
-                    ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
-                )
-            {
-                progress.warn(
-                    tr("Could not remove the old configuration", "清理旧配置失败"),
-                    &message!("{}: {error}", "{}：{error}", parent.display()),
                 );
             }
         }
         Ok(result)
+    }
+
+    fn remove_directory(&self, directory: &Path) -> std::io::Result<()> {
+        let resolved = directory.canonicalize()?;
+        let relative = resolved
+            .strip_prefix(self.directory.canonicalize()?)
+            .map_err(|_| ErrorKind::InvalidInput)?;
+        if relative.parent().is_none_or(|p| p.as_os_str().is_empty())
+            || self.directory.join(relative) != directory
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        fs::remove_dir_all(&resolved)?;
+        match fs::remove_dir(resolved.parent().unwrap()) {
+            Err(error) if error.kind() != ErrorKind::DirectoryNotEmpty => Err(error),
+            _ => Ok(()),
+        }
     }
 
     pub fn write(&self, path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
