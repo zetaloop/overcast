@@ -268,8 +268,11 @@ pub struct Listener {
 fn configure(source: &mut Inbound, modes: &BTreeSet<Mode>) {
     match &mut source.protocol {
         Protocol::Mixed(value) => {
-            value.http.versions = versions(modes);
-            value.http.enabled = !value.http.versions.is_empty();
+            let versions = versions(modes);
+            value.http.enabled = !versions.is_empty();
+            if !value.http.versions.is_empty() {
+                value.http.versions = versions;
+            }
             value.socks.enabled = modes.contains(&Mode::Socks);
             if source.core == Core::Mihomo {
                 value.udp = modes.contains(&Mode::SocksUdp);
@@ -794,6 +797,9 @@ fn merge(
                         "HTTP",
                         &members,
                     )?;
+                    if current.http.versions.is_empty() {
+                        current.http.versions.clone_from(&other.http.versions);
+                    }
                 } else if other.http.enabled {
                     current.http = other.http.clone();
                 }

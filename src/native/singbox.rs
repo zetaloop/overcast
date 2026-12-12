@@ -107,15 +107,15 @@ pub fn outbound(
         Connection::Http(value) => {
             let mut options = Options::new(&value.http)?;
             options.take("version");
-            output.insert(
-                "version".to_owned(),
-                json!(match value.http.version {
-                    connection::HttpVersion::Auto => 0,
-                    connection::HttpVersion::Http1 => 1,
-                    connection::HttpVersion::Http2 => 2,
-                    connection::HttpVersion::Http3 => 3,
-                }),
-            );
+            let version = match value.http.version {
+                connection::HttpVersion::Auto => None,
+                connection::HttpVersion::Http1 => Some(1),
+                connection::HttpVersion::Http2 => Some(2),
+                connection::HttpVersion::Http3 => Some(3),
+            };
+            if let Some(version) = version {
+                output.insert("version".to_owned(), json!(version));
+            }
             options.rename(
                 &mut output,
                 &[("fixed_version", "disable_version_fallback")],
@@ -683,25 +683,21 @@ pub fn listeners(
         output.insert("type".to_owned(), json!("socks"));
         return Ok(vec![output]);
     }
-    let versions: Vec<_> = if value.http.versions.is_empty() {
-        vec![1, 2]
-    } else {
-        value
-            .http
-            .versions
-            .iter()
-            .map(|version| match version {
-                inbound::HttpVersion::Http1 => 1,
-                inbound::HttpVersion::Http2 => 2,
-                inbound::HttpVersion::Http3 => 3,
-            })
-            .collect()
-    };
+    let versions: Vec<_> = value
+        .http
+        .versions
+        .iter()
+        .map(|version| match version {
+            inbound::HttpVersion::Http1 => 1,
+            inbound::HttpVersion::Http2 => 2,
+            inbound::HttpVersion::Http3 => 3,
+        })
+        .collect();
     let mut options = Options::new(&value.http)?;
     options.take("enabled");
     options.take("versions");
     if value.socks.enabled {
-        if !versions.contains(&1) || !versions.contains(&2) {
+        if !versions.is_empty() && (!versions.contains(&1) || !versions.contains(&2)) {
             return unsupported(tr(
                 "sing-box mixed inbounds enable HTTP/1 and HTTP/2 together",
                 "sing-box Mixed 的 HTTP/1 与 HTTP/2 共同启用",
@@ -723,7 +719,9 @@ pub fn listeners(
         }
     } else {
         output.insert("type".to_owned(), json!("http"));
-        output.insert("version".to_owned(), json!(versions));
+        if !versions.is_empty() {
+            output.insert("version".to_owned(), json!(versions));
+        }
         http(&mut options, &mut output)?;
         options.finish(tr("sing-box HTTP inbound", "sing-box HTTP 入站"))?;
     }
