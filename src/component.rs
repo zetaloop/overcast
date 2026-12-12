@@ -4,6 +4,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::BufReader,
     path::{Path, PathBuf},
+    process::Command,
     thread,
 };
 
@@ -18,7 +19,7 @@ use ureq::Agent;
 
 use crate::{
     Result,
-    config::Store,
+    config::{Config, Store},
     progress::{Progress, Step},
     resource::{self, Asset, Release, Resources},
     tui::{Action, Item, Menu, Screen},
@@ -35,10 +36,33 @@ pub enum Component {
     Usque,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Settings {
-    pub preview: bool,
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    Preview(bool),
+    Cloudflare(bool),
+}
+
+impl Channel {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Preview(false) => tr("Stable", "稳定版"),
+            Self::Preview(true) => tr("Include prereleases", "包含预览版"),
+            Self::Cloudflare(false) => tr("Standard", "标准版"),
+            Self::Cloudflare(true) => tr("Cloudflare", "Cloudflare 版"),
+        }
+    }
+
+    fn toggle(self) -> Self {
+        match self {
+            Self::Preview(enabled) => Self::Preview(!enabled),
+            Self::Cloudflare(enabled) => Self::Cloudflare(!enabled),
+        }
+    }
+
+    pub fn cloudflare(self) -> bool {
+        self == Self::Cloudflare(true)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -48,6 +72,22 @@ pub struct Installed {
     pub version: String,
     pub asset: u64,
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudflare: Option<String>,
+}
+
+struct Candidate {
+    release: Release,
+    cloudflare: Option<String>,
+}
+
+impl Installed {
+    fn directory(&self, parent: &Path) -> PathBuf {
+        match &self.cloudflare {
+            Some(version) => parent.join(format!("{}-cloudflare-{version}", self.asset)),
+            None => parent.join(self.asset.to_string()),
+        }
+    }
 }
 
 struct Package<'a> {
@@ -59,6 +99,49 @@ struct Package<'a> {
 enum Prepared {
     Program(Installed),
     Overcast(Option<crate::update::Update>),
+}
+
+impl Prepared {
+    fn apply(
+        self,
+        store: &Store,
+        component: Component,
+        change: Option<Channel>,
+        progress: &Progress,
+    ) -> Result<Option<crate::update::Installed>> {
+        let set_channel = |config: &mut Config| {
+            change.and_then(|channel| config.components.insert(component, channel))
+        };
+        let update = match self {
+            Self::Program(program) => {
+                store.update(progress, |config, resources| {
+                    set_channel(config);
+                    resources.components.insert(component, program);
+                    Ok(())
+                })?;
+                return Ok(None);
+            }
+            Self::Overcast(update) => update,
+        };
+        if change.is_none() {
+            return update.map(|v| v.install(store, progress)).transpose();
+        }
+        let previous = store.update(progress, |config, _| Ok(set_channel(config)))?;
+        match update.map(|v| v.install(store, progress)).transpose() {
+            Ok(installed) => Ok(installed),
+            Err(error) => {
+                store.update(&Progress::default(), |config, _| {
+                    if let Some(channel) = previous {
+                        config.components.insert(component, channel);
+                    } else {
+                        config.components.remove(&component);
+                    }
+                    Ok(())
+                })?;
+                Err(error)
+            }
+        }
+    }
 }
 
 impl Component {
@@ -116,37 +199,28 @@ impl Component {
     }
 
     pub fn program(self, store: &Store, installed: &Installed) -> Result<PathBuf> {
-        Ok(self
-            .directory(store, &installed.tag)?
-            .join(installed.asset.to_string())
-            .join(&installed.path))
+        let parent = self.directory(store, &installed.tag)?;
+        Ok(installed.directory(&parent).join(&installed.path))
     }
 
     pub fn ensure(
         self,
         store: &Store,
-        preview: bool,
+        channel: Channel,
         resources: &mut Resources,
         progress: &Progress,
     ) -> Result<()> {
         if let Some(installed) = resources.components.get(&self)
+            && installed.cloudflare.is_some() == channel.cloudflare()
             && self.program(store, installed)?.try_exists()?
         {
             return Ok(());
         }
         let client = resource::client();
-        let release = self.release(
-            &client,
-            resources
-                .components
-                .get(&self)
-                .map(|value| value.tag.as_str()),
-            preview,
-            progress,
-        )?;
-        resources
-            .components
-            .insert(self, self.install(store, &client, &release, progress)?);
+        let current = resources.components.get(&self);
+        let release = self.release(&client, current, channel, progress)?;
+        let program = self.install(store, &client, &release, current, progress)?;
+        resources.components.insert(self, program);
         Ok(())
     }
 
@@ -172,22 +246,22 @@ impl Component {
     fn release(
         self,
         client: &Agent,
-        version: Option<&str>,
-        preview: bool,
+        current: Option<&Installed>,
+        channel: Channel,
         progress: &Progress,
-    ) -> Result<Release> {
+    ) -> Result<Candidate> {
         let step = progress.activity(tr("Checking releases", "查询版本"));
         let url = url::Url::parse(&format!(
             "https://api.github.com/repos/{}/releases",
             self.repository()
         ))?;
-        let release = if let Some(version) = version {
+        let release = if let Some(program) = current.filter(|_| !channel.cloudflare()) {
             let mut url = url.clone();
             url.path_segments_mut()
                 .map_err(|_| tr("Invalid release URL", "版本地址格式不正确"))?
-                .extend(["tags", version]);
+                .extend(["tags", &program.tag]);
             resource::json(client, url.as_str(), progress, &step)?
-        } else if preview {
+        } else if channel == Channel::Preview(true) {
             let mut releases: Vec<Release> = resource::json(client, url.as_str(), progress, &step)?;
             if self == Self::Mihomo
                 && !releases
@@ -221,8 +295,37 @@ impl Component {
                 .push("latest");
             resource::json(client, url.as_str(), progress, &step)?
         };
-        step.finish(self.package(&release)?.version);
-        Ok(release)
+        let cloudflare = if channel.cloudflare() {
+            #[derive(Deserialize)]
+            struct Module {
+                #[serde(rename = "Version")]
+                version: String,
+            }
+            let module: Module = resource::json(
+                client,
+                "https://proxy.golang.org/github.com/caddy-dns/cloudflare/@latest",
+                progress,
+                &step,
+            )?;
+            semver::Version::parse(module.version.trim_start_matches('v'))?;
+            Some(module.version)
+        } else {
+            None
+        };
+        let candidate = Candidate {
+            release,
+            cloudflare,
+        };
+        step.finish(self.version_label(&candidate)?);
+        Ok(candidate)
+    }
+
+    fn version_label(self, candidate: &Candidate) -> Result<String> {
+        let version = self.package(&candidate.release)?.version;
+        Ok(match &candidate.cloudflare {
+            Some(plugin) => format!("{version} + Cloudflare {plugin}"),
+            None => version,
+        })
     }
 
     fn package(self, release: &Release) -> Result<Package<'_>> {
@@ -353,18 +456,19 @@ impl Component {
         self,
         store: &Store,
         client: &Agent,
-        release: &Release,
+        candidate: &Candidate,
+        current: Option<&Installed>,
         progress: &Progress,
     ) -> Result<Prepared> {
         match self {
             Self::Overcast => Ok(Prepared::Overcast(crate::update::Update::prepare(
                 client,
-                self.package(release)?.asset,
-                &release.tag_name,
+                self.package(&candidate.release)?.asset,
+                &candidate.release.tag_name,
                 progress,
             )?)),
             _ => Ok(Prepared::Program(
-                self.install(store, client, release, progress)?,
+                self.install(store, client, candidate, current, progress)?,
             )),
         }
     }
@@ -373,48 +477,47 @@ impl Component {
         self,
         store: &Store,
         client: &Agent,
-        release: &Release,
+        candidate: &Candidate,
+        current: Option<&Installed>,
         progress: &Progress,
     ) -> Result<Installed> {
-        let Package {
-            asset,
-            member,
-            version,
-        } = self.package(release)?;
+        let release = &candidate.release;
+        let Package { asset, member, .. } = self.package(release)?;
+        let mut installed = Installed {
+            tag: release.tag_name.clone(),
+            version: self.version_label(candidate)?,
+            asset: asset.id,
+            path: PathBuf::new(),
+            cloudflare: candidate.cloudflare.clone(),
+        };
         let parent = self.directory(store, &release.tag_name)?;
-        let directory = parent.join(asset.id.to_string());
-        let path = if !directory.try_exists()? {
+        let directory = installed.directory(&parent);
+        if !directory.try_exists()? {
             store.create_dir(&parent)?;
-            let mut download = NamedTempFile::new_in(&parent)?;
-            asset.download(client, download.as_file_mut(), progress)?;
             let unpacked = tempdir_in(&parent)?;
-            let step = progress.activity(tr("Extracting binary", "展开程序"));
-            unpack(
-                download.as_file_mut(),
-                &asset.name,
-                &member,
-                unpacked.path(),
-                progress,
-                &step,
-            )?;
-            progress.check()?;
-            let paths = files(unpacked.path())?;
-            let binary = paths
-                .iter()
-                .find(|path| {
-                    path.file_name().is_some_and(|name| name == member.as_str()) && path.is_file()
-                })
-                .ok_or_else(|| {
-                    message!(
-                        "{} does not contain {member}",
-                        "{} 中没有找到 {member}",
-                        asset.name
-                    )
-                })?;
-            let path = binary.strip_prefix(unpacked.path())?.to_owned();
-            #[cfg(unix)]
-            fs::set_permissions(binary, fs::Permissions::from_mode(0o700))?;
-            for path in &paths {
+            if let Some(plugin) = &candidate.cloudflare {
+                let base = current.map(|v| self.program(store, v)).transpose()?;
+                let stage = tempdir_in(&parent)?;
+                let binary = if let Some(path) = base
+                    && path.try_exists()?
+                {
+                    let copy = stage.path().join(&member);
+                    fs::copy(path, &copy)?;
+                    copy
+                } else {
+                    download(client, asset, &member, stage.path(), progress)?
+                };
+                let step = progress.activity(tr(
+                    "Installing Caddy with Cloudflare",
+                    "安装 Cloudflare 版 Caddy",
+                ));
+                cloudflare(&binary, &installed.tag, plugin)?;
+                fs::rename(binary, unpacked.path().join(&member))?;
+                step.finish(&installed.version);
+            } else {
+                download(client, asset, &member, unpacked.path(), progress)?;
+            }
+            for path in files(unpacked.path())? {
                 progress.check()?;
                 if path.symlink_metadata()?.is_file() {
                     OpenOptions::new().write(true).open(path)?.sync_all()?;
@@ -429,34 +532,92 @@ impl Component {
                     ) && directory.is_dir() => {}
                 Err(error) => return Err(error.into()),
             }
-            step.finish(&version);
-            path
-        } else {
-            let binary = files(&directory)?
-                .into_iter()
-                .find(|path| {
-                    path.file_name().is_some_and(|name| name == member.as_str()) && path.is_file()
-                })
-                .ok_or_else(|| {
-                    message!(
-                        "{} does not contain {member}",
-                        "{} 中没有找到 {member}",
-                        directory.display()
-                    )
-                })?;
-            binary.strip_prefix(&directory)?.to_owned()
-        };
-        let installed = Installed {
-            tag: release.tag_name.clone(),
-            version,
-            asset: asset.id,
-            path,
-        };
+        }
+        installed.path = binary(&directory, &member)?
+            .strip_prefix(&directory)?
+            .to_owned();
         progress.check()?;
         let detail = format!("{} {}", self.name(), installed.version);
         progress.record(tr("Ready", "准备完成"), &detail);
         Ok(installed)
     }
+}
+
+fn binary(directory: &Path, member: &str) -> Result<PathBuf> {
+    files(directory)?
+        .into_iter()
+        .find(|path| path.file_name().is_some_and(|name| name == member) && path.is_file())
+        .ok_or_else(|| {
+            message!(
+                "{} does not contain {member}",
+                "{} 中没有找到 {member}",
+                directory.display()
+            )
+            .into()
+        })
+}
+
+fn download(
+    client: &Agent,
+    asset: &Asset,
+    member: &str,
+    directory: &Path,
+    progress: &Progress,
+) -> Result<PathBuf> {
+    let mut download = NamedTempFile::new_in(directory.parent().unwrap())?;
+    asset.download(client, download.as_file_mut(), progress)?;
+    let step = progress.activity(tr("Extracting binary", "展开程序"));
+    unpack(
+        download.as_file_mut(),
+        &asset.name,
+        member,
+        directory,
+        progress,
+        &step,
+    )?;
+    progress.check()?;
+    let path = binary(directory, member)?;
+    #[cfg(unix)]
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    step.finish(member);
+    Ok(path)
+}
+
+fn cloudflare(binary: &Path, version: &str, plugin: &str) -> Result<()> {
+    use crate::service::execute;
+    let installed = || -> Result<Option<String>> {
+        let modules = execute(Command::new(binary).args([
+            "list-modules",
+            "--skip-standard",
+            "--versions",
+            "--json",
+        ]))?;
+        let modules: Vec<serde_json::Value> = serde_json::from_str(&modules)?;
+        Ok(modules
+            .iter()
+            .find(|m| m["module_name"] == "dns.providers.cloudflare")
+            .and_then(|m| m["version"].as_str())
+            .map(str::to_owned))
+    };
+    let mut command = Command::new(binary);
+    if installed()?.as_deref() == Some(plugin) {
+        command.arg("upgrade");
+    } else {
+        command
+            .arg("add-package")
+            .arg(format!("github.com/caddy-dns/cloudflare@{plugin}"));
+    }
+    execute(command.arg("--keep-backup"))?;
+    let actual = execute(Command::new(binary).arg("version"))?;
+    if actual.split_whitespace().next() != Some(version) || installed()?.as_deref() != Some(plugin)
+    {
+        return Err(message!(
+            "Caddy did not provide {version} with Cloudflare {plugin}",
+            "Caddy 返回的程序与所需版本不符：Caddy {version}，Cloudflare {plugin}"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn unpack(
@@ -543,18 +704,19 @@ pub fn edit(
 ) -> Result<Option<crate::update::Installed>> {
     let mut selected = 0;
     let mut notice = String::new();
-    let mut latest: Option<Release> = None;
+    let mut latest = String::new();
     loop {
         let config = store.load()?;
         let resources = Resources::load(store)?;
-        let preview = config.preview(component);
+        let channel = config.channel(component);
+        let installed = resources.components.get(&component);
         let own = component == Component::Overcast;
         let version = component
             .version(&resources)
             .unwrap_or(tr("Not installed", "未安装"));
-        let channel = if own { crate::update::channel()? } else { None };
+        let package = if own { crate::update::channel()? } else { None };
         let mut heading = message!("Current version: {version}", "当前版本：{version}");
-        if let Some(channel) = channel.as_ref().map(|c| &c.name) {
+        if let Some(channel) = package.as_ref().map(|c| &c.name) {
             heading.push_str(&message!(
                 " (installed via {channel})",
                 "（{channel} 安装）"
@@ -566,16 +728,12 @@ pub fn edit(
                 tr("Install latest version", "安装最新版").stylized(),
             ),
             Item::new("check", tr("Check for updates", "检查更新").stylized()),
-            Item::new(
-                "preview",
-                tr("Include prereleases", "包含预览版").stylized(),
-            ),
+            Item::new("channel", tr("Update channel", "更新渠道").stylized()),
             Item::new("back", tr("Back", "返回").stylized()),
         ];
-        items[2].marker = if preview { "■" } else { "□" };
-        if let Some(release) = &latest {
-            items[0].value = component.package(release)?.version;
-        }
+        items[0].value.clone_from(&latest);
+        items[2].value = channel.label().to_owned();
+        items[2].show_value = true;
         let menu = Menu {
             title: component.name(),
             heading: &heading,
@@ -595,13 +753,26 @@ pub fn edit(
                 .work(
                     tr("Checking releases", "查询版本"),
                     component.name(),
-                    |progress| component.release(client, None, preview, progress),
+                    |progress| {
+                        let candidate = component.release(client, None, channel, progress)?;
+                        component.version_label(&candidate)
+                    },
                 )
-                .map(|release| {
-                    latest = Some(release);
+                .map(|version| {
+                    latest = version;
                 }),
-            "install" => {
-                if let Some(channel) = channel.as_ref().map(|c| &c.name) {
+            "channel" if !own && installed.is_none() => screen
+                .work(component.name(), "", |progress| {
+                    store.update(progress, |config, _| {
+                        config.components.insert(component, channel.toggle());
+                        Ok(())
+                    })
+                })
+                .map(|()| latest.clear()),
+            "install" | "channel" => {
+                let switching = items[selected].key == "channel";
+                let target = if switching { channel.toggle() } else { channel };
+                if let Some(channel) = package.as_ref().map(|c| &c.name) {
                     let mut selected = 0;
                     let choices = [
                         Item::new("back", tr("Back", "返回").stylized()),
@@ -627,41 +798,28 @@ pub fn edit(
                     tr("Installing component", "安装组件"),
                     component.name(),
                     |progress| {
-                        let release = component.release(client, None, preview, progress)?;
-                        let updated = match component.prepare(store, client, &release, progress)? {
-                            Prepared::Overcast(update) => {
-                                update.map(|v| v.install(store, progress)).transpose()?
-                            }
-                            Prepared::Program(installed) => {
-                                store.update(progress, |_, resources| {
-                                    resources.components.insert(component, installed);
-                                    Ok(())
-                                })?;
-                                None
-                            }
-                        };
-                        Ok((release, updated))
+                        let candidate = component.release(client, None, target, progress)?;
+                        let version = component.version_label(&candidate)?;
+                        let prepared =
+                            component.prepare(store, client, &candidate, installed, progress)?;
+                        let updated = prepared.apply(
+                            store,
+                            component,
+                            switching.then_some(target),
+                            progress,
+                        )?;
+                        Ok((version, updated))
                     },
                 );
                 match result {
                     Ok((_, Some(update))) => return Ok(Some(update)),
-                    Ok((release, None)) => {
-                        latest = Some(release);
+                    Ok((version, None)) => {
+                        latest = version;
                         Ok(())
                     }
                     Err(error) => Err(error),
                 }
             }
-            "preview" => screen
-                .work(component.name(), "", |progress| {
-                    store.update(progress, |config, _| {
-                        config.components.entry(component).or_default().preview = !preview;
-                        Ok(())
-                    })
-                })
-                .map(|()| {
-                    latest = None;
-                }),
             _ => return Ok(None),
         };
         notice = result
@@ -688,11 +846,14 @@ pub fn update(
             .map(|component| {
                 let progress = progress.group(component.name());
                 let client = &client;
-                let preview = config.preview(component);
+                let channel = config.channel(component);
+                let installed = resources.components.get(&component);
                 scope.spawn(move || {
                     let result = component
-                        .release(client, None, preview, &progress)
-                        .and_then(|release| component.prepare(store, client, &release, &progress));
+                        .release(client, None, channel, &progress)
+                        .and_then(|candidate| {
+                            component.prepare(store, client, &candidate, installed, &progress)
+                        });
                     if let Err(error) = &result {
                         progress.fail(&error.to_string());
                     }

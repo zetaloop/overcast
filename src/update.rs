@@ -116,7 +116,9 @@ impl Update {
             "Overcast 发布标签缺少 v 前缀",
         ))?)?;
         let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
-        if candidate.cmp_precedence(&current).is_lt() {
+        if candidate.cmp_precedence(&current).is_lt()
+            && (current.pre.is_empty() || !candidate.pre.is_empty())
+        {
             return Ok(None);
         }
         let expected = asset

@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     Result,
-    component::{Component, Settings},
+    component::{Channel, Component},
     endpoint::Endpoint,
     inbound::{Inbound, Protocol, Security},
     native,
@@ -31,7 +31,7 @@ pub struct Config {
     pub inbounds: Vec<Inbound>,
     pub outbounds: Vec<Outbound>,
     pub rules: Vec<Rule>,
-    pub components: BTreeMap<Component, Settings>,
+    pub components: BTreeMap<Component, Channel>,
     pub maintenance: crate::maintenance::Schedule,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub keys: BTreeMap<Uuid, crate::keys::Keys>,
@@ -59,10 +59,13 @@ pub enum Reference {
 }
 
 impl Config {
-    pub fn preview(&self, component: Component) -> bool {
-        self.components
-            .get(&component)
-            .is_some_and(|settings| settings.preview)
+    pub fn channel(&self, component: Component) -> Channel {
+        match component {
+            Component::Caddy => Channel::Cloudflare(
+                self.components.get(&component) == Some(&Channel::Cloudflare(true)),
+            ),
+            _ => Channel::Preview(self.components.get(&component) == Some(&Channel::Preview(true))),
+        }
     }
 
     fn objects(&self) -> HashSet<Reference> {

@@ -176,7 +176,7 @@ impl Deployment {
         {
             component.ensure(
                 store,
-                config.preview(*component),
+                config.channel(*component),
                 resources,
                 &progress.group(component.name()),
             )?;
@@ -1088,7 +1088,7 @@ fn reload(active: &Unit, unit: &Unit) -> Result<()> {
     Ok(())
 }
 
-fn execute(command: &mut Command) -> Result<String> {
+pub(crate) fn execute(command: &mut Command) -> Result<String> {
     let output = command.output().map_err(|error| {
         message!(
             "Could not run {}: {error}",

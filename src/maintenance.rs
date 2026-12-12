@@ -283,7 +283,7 @@ pub fn update(store: &Store, progress: &Progress) -> Result<Option<crate::update
     let update = store.update(progress, |current, resources| {
         for (component, program) in prepared.components {
             if resources.components.get(&component) == selected.components.get(&component)
-                && current.preview(component) == config.preview(component)
+                && current.channel(component) == config.channel(component)
             {
                 resources.components.insert(component, program);
             }
@@ -292,7 +292,7 @@ pub fn update(store: &Store, progress: &Progress) -> Result<Option<crate::update
             resources.geodata = prepared.geodata;
         }
         Ok(update.filter(|_| {
-            current.preview(Component::Overcast) == config.preview(Component::Overcast)
+            current.channel(Component::Overcast) == config.channel(Component::Overcast)
         }))
     })?;
     update
