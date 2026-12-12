@@ -45,6 +45,17 @@ choices!(Challenge {
     Dns: "dns-01" => "DNS-01",
 });
 
+impl Challenge {
+    pub fn ports(self) -> &'static [u16] {
+        match self {
+            Self::Auto => &[80, 443],
+            Self::Http => &[80],
+            Self::TlsAlpn => &[443],
+            Self::Dns => &[],
+        }
+    }
+}
+
 pub type Zones = BTreeMap<String, Token>;
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -205,6 +216,34 @@ pub fn root(store: &Store) -> PathBuf {
     store.directory.join("caddy/pki/authorities/local/root.crt")
 }
 
+pub fn ready(store: &Store, name: &str) -> Result<bool> {
+    let (certificate, key) = paths(store, name);
+    let bytes = match fs::read(&certificate) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let certificates = x509_cert::Certificate::load_pem_chain(&bytes)?;
+    let certificate = certificates.first().ok_or_else(|| {
+        message!(
+            "Certificate file is empty: {}",
+            "证书文件为空：{}",
+            certificate.display()
+        )
+    })?;
+    let now = SystemTime::now();
+    let validity = certificate.tbs_certificate().validity();
+    if now < validity.not_before.to_system_time() {
+        return Err(message!(
+            "Certificate {name} is valid from {}",
+            "证书 {name} 从 {} 开始生效",
+            validity.not_before
+        )
+        .into());
+    }
+    Ok(key.try_exists()? && now < validity.not_after.to_system_time())
+}
+
 pub fn wait(
     store: &Store,
     names: &BTreeSet<String>,
@@ -240,40 +279,11 @@ pub fn wait(
         if let Some(error) = failure.lock().expect("certificate lock poisoned").take() {
             return Err(error.into());
         }
-        let mut ready = true;
-        let now = SystemTime::now();
+        let mut complete = true;
         for name in names {
-            let (certificate, key) = paths(store, name);
-            let bytes = match fs::read(&certificate) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == ErrorKind::NotFound => {
-                    ready = false;
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let certificates = x509_cert::Certificate::load_pem_chain(&bytes)?;
-            let certificate = certificates.first().ok_or_else(|| {
-                message!(
-                    "Certificate file is empty: {}",
-                    "证书文件为空：{}",
-                    certificate.display()
-                )
-            })?;
-            let validity = certificate.tbs_certificate().validity();
-            if now < validity.not_before.to_system_time() {
-                return Err(message!(
-                    "Certificate {name} is valid from {}",
-                    "证书 {name} 从 {} 开始生效",
-                    validity.not_before
-                )
-                .into());
-            }
-            if !key.try_exists()? || now >= validity.not_after.to_system_time() {
-                ready = false;
-            }
+            complete &= ready(store, name)?;
         }
-        Ok(ready)
+        Ok(complete)
     })
 }
 
@@ -297,7 +307,7 @@ pub fn request(names: &mut BTreeMap<String, Challenge>, source: &Inbound) -> Res
 pub fn config(
     store: &Store,
     config: &Config,
-    names: &BTreeMap<String, Challenge>,
+    names: &mut BTreeMap<String, Challenge>,
     port: u16,
     [http, alpn]: [Option<&str>; 2],
 ) -> Result<(Value, BTreeMap<String, String>)> {
@@ -305,7 +315,8 @@ pub fn config(
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     let mut local = Vec::new();
     let mut requires_cloudflare = Vec::new();
-    for (name, &challenge) in names {
+    for (name, requested) in names.iter_mut() {
+        let challenge = *requested;
         if !public(name) {
             if challenge != Challenge::Auto {
                 return Err(message!(
@@ -370,6 +381,7 @@ pub fn config(
             requires_cloudflare.push(name.as_str());
             continue;
         }
+        *requested = method;
         let zone = zone.filter(|_| method == Challenge::Dns);
         // Caddy uses the first matching policy, including wildcard matches.
         groups
@@ -413,7 +425,8 @@ pub fn config(
         }
         policies.push(json!({"subjects": subjects, "issuers": [issuer]}));
     }
-    if !local.is_empty() {
+    let has_local = !local.is_empty();
+    if has_local {
         policies.push(json!({"subjects": local, "issuers": [{"module": "internal"}]}));
     }
     let mut output = json!({
@@ -421,7 +434,7 @@ pub fn config(
         "storage": {"module": "file_system", "root": store.directory.join("caddy")},
         "apps": {"tls": {"certificates": {"automate": names.keys().collect::<Vec<_>>()}, "automation": {"policies": policies}}},
     });
-    if !local.is_empty() {
+    if has_local {
         output["apps"]["pki"] =
             json!({"certificate_authorities": {"local": {"install_trust": false}}});
     }

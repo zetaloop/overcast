@@ -52,6 +52,8 @@ pub struct Deployment {
     pub config: Config,
     pub geodata: Option<u64>,
     pub ports: BTreeMap<String, u16>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    challenges: BTreeMap<String, certificate::Challenge>,
     pub coverage: crate::graph::Coverage,
     units: Vec<Unit>,
 }
@@ -65,6 +67,8 @@ struct Unit {
     assets: Vec<String>,
     environment: BTreeMap<String, String>,
     certificates: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    acme_ports: BTreeSet<u16>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -175,6 +179,7 @@ impl Deployment {
             assets,
             environment,
             certificates,
+            acme_ports,
         } in &state.instances
         {
             component.ensure(
@@ -202,6 +207,7 @@ impl Deployment {
                 assets: assets.clone(),
                 environment: environment.clone(),
                 certificates: certificates.clone(),
+                acme_ports: acme_ports.clone(),
             };
             if let Some(old) = previous.units.iter().find(|old| old.name == unit.name)
                 && unit.equivalent(old)?
@@ -211,6 +217,7 @@ impl Deployment {
             deployment.units.push(unit);
         }
         deployment.ports = state.ports.clone();
+        deployment.challenges = state.challenges.clone();
         Ok(deployment)
     }
 
@@ -260,6 +267,7 @@ impl Unit {
             || self.program != other.program
             || self.environment != other.environment
             || self.certificates != other.certificates
+            || self.acme_ports != other.acme_ports
             || self.assets != other.assets
         {
             return Ok(false);
@@ -806,6 +814,19 @@ impl Orchestrator<'_> {
             })
             .map(|unit| unit.name.clone())
             .collect();
+        let mut obsolete: BTreeSet<_> = self
+            .running
+            .values()
+            .filter(|process| {
+                process.unit.component != Component::Caddy
+                    && (changed.contains(&process.unit.name)
+                        || !target
+                            .units
+                            .iter()
+                            .any(|unit| unit.name == process.unit.name))
+            })
+            .map(|process| process.unit.name.clone())
+            .collect();
         let caddy = self
             .running
             .values()
@@ -819,6 +840,23 @@ impl Orchestrator<'_> {
                 None,
             )?;
             unit.check(self.progress)?;
+            for (name, challenge) in &target.challenges {
+                let conflicts = |unit: &String| {
+                    challenge
+                        .ports()
+                        .iter()
+                        .any(|port| self.running[unit].unit.acme_ports.contains(port))
+                };
+                if certificate::public(name)
+                    && obsolete.iter().any(conflicts)
+                    && !certificate::ready(self.store, name)?
+                {
+                    let blocking: Vec<_> = obsolete.extract_if(.., conflicts).collect();
+                    for name in blocking {
+                        self.stop_proxy(target.id, &name)?;
+                    }
+                }
+            }
             match caddy
                 .as_ref()
                 .and_then(|name| self.running.get_mut(name))
@@ -880,27 +918,8 @@ impl Orchestrator<'_> {
             )?;
             unit.check(self.progress)?;
         }
-        let obsolete: Vec<_> = self
-            .running
-            .values()
-            .filter(|process| {
-                process.unit.component != Component::Caddy
-                    && (changed.contains(&process.unit.name)
-                        || !target
-                            .units
-                            .iter()
-                            .any(|unit| unit.name == process.unit.name))
-            })
-            .map(|process| process.unit.name.clone())
-            .collect();
         for name in obsolete {
-            report(
-                self.store,
-                target.id,
-                Some(message!("Stopping {name}", "停止 {name}")),
-                None,
-            )?;
-            self.stop(&name);
+            self.stop_proxy(target.id, &name)?;
         }
         for unit in target
             .units
@@ -987,6 +1006,17 @@ impl Orchestrator<'_> {
             .into());
         }
         self.running.insert(unit.name.clone(), process);
+        Ok(())
+    }
+
+    fn stop_proxy(&mut self, id: Uuid, name: &str) -> Result<()> {
+        report(
+            self.store,
+            id,
+            Some(message!("Stopping {name}", "停止 {name}")),
+            None,
+        )?;
+        self.stop(name);
         Ok(())
     }
 

@@ -67,6 +67,7 @@ impl Prepared {
 #[derive(Default)]
 pub struct State {
     pub ports: BTreeMap<String, u16>,
+    pub challenges: BTreeMap<String, certificate::Challenge>,
     pub instances: Vec<Instance>,
 }
 
@@ -76,6 +77,7 @@ pub struct Instance {
     pub assets: Vec<String>,
     pub environment: BTreeMap<String, String>,
     pub certificates: BTreeSet<String>,
+    pub acme_ports: BTreeSet<u16>,
 }
 
 struct Service {
@@ -86,6 +88,7 @@ struct Service {
     outbounds: Vec<Value>,
     rules: Vec<routing::Rule>,
     certificates: BTreeSet<String>,
+    acme_ports: BTreeSet<u16>,
 }
 
 #[derive(Clone)]
@@ -349,6 +352,7 @@ fn generate(
     let step = progress.activity(tr("Generating core configurations", "生成核心配置"));
     let mut receivers = Vec::new();
     let mut certificates = BTreeMap::new();
+    let mut occupied = BTreeMap::new();
     for (index, listener) in listeners.iter_mut().enumerate() {
         progress.check()?;
         let sender = listener.source.core;
@@ -412,6 +416,12 @@ fn generate(
                 value.contains_key("fallback") || value.contains_key("fallback_for_alpn")
             });
         let service = builder.service(core, globals, BTreeMap::new());
+        if listener.binding.intersects(&validation) {
+            for &port in listener.binding.ports.intersection(&validation.ports) {
+                builder.services[service].acme_ports.insert(port);
+                occupied.entry(port).or_insert(index);
+            }
+        }
         if matches!(inbound.security, crate::inbound::Security::Tls(_)) {
             for member in &listener.members {
                 let source = graph.entries[member.entry].inbound;
@@ -685,17 +695,15 @@ fn generate(
         None
     } else {
         let occupied = [80, 443].map(|port| {
-            validation.ports = BTreeSet::from([port]);
-            listeners
-                .iter()
-                .find(|listener| listener.binding.overlaps(&validation))
-                .map(|listener| listener.source.name.as_str())
+            occupied
+                .get(&port)
+                .map(|&index| listeners[index].source.name.as_str())
         });
         let port = builder.port("caddy", BTreeSet::from([graph::Network::Tcp]))?;
         Some(certificate::config(
             store,
             config,
-            &certificates,
+            &mut certificates,
             port,
             occupied,
         )?)
@@ -710,6 +718,7 @@ fn generate(
         .tempdir_in(&root)?;
     let mut state = State {
         ports: builder.ports,
+        challenges: certificates,
         instances: Vec::new(),
     };
     for (index, service) in builder.services.into_iter().enumerate() {
@@ -819,6 +828,7 @@ fn generate(
             assets,
             environment,
             certificates: service.certificates,
+            acme_ports: service.acme_ports,
         });
     }
     if let Some((config, environment)) = caddy {
@@ -834,6 +844,7 @@ fn generate(
             assets: Vec::new(),
             environment,
             certificates: BTreeSet::new(),
+            acme_ports: BTreeSet::new(),
         });
     }
     progress.check()?;
@@ -1023,6 +1034,7 @@ impl<'a> Builder<'a> {
             outbounds: Vec::new(),
             rules: Vec::new(),
             certificates: BTreeSet::new(),
+            acme_ports: BTreeSet::new(),
         });
         index
     }
